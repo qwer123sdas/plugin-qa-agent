@@ -1,0 +1,11 @@
+runtime_engine: codex-cli
+codex_executable: codex
+verified_cli_version: "0.174.0"
+timeout_seconds: 120
+sandbox_mode: read-only
+workspace_root: workspace
+artifact_root: artifacts
+
+# Design constraints for future phases.
+auto_repair_max_iterations: 3
+auto_publish: false

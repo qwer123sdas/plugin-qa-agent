@@ -1,0 +1,9 @@
+target_id: prompt-coach
+original_source: source/prompt-coach
+source_metadata: source-metadata.json
+skill_name: prompt-coach
+invocation:
+  mode: explicit_skill
+  method: codex_dollar_mention
+runtime_workspace: workspace
+smoke_dataset: datasets/prompt-coach/smoke.jsonl
