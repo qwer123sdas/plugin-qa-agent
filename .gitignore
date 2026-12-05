@@ -22,3 +22,5 @@ credentials.json
 !/artifacts/*/.gitkeep
 /reports/*
 !/reports/.gitkeep
+!/reports/runtime-poc-report.md
+!/reports/step5-runtime-qa.md

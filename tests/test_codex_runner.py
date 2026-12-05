@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ class RunnerTests(unittest.TestCase):
                                                          return_value=["codex-fixture"]))
         self.enterContext(patch.dict(os.environ, {"CODEX_API_KEY": "unit-test-secret"}))
         self.user_skills = self.enterContext(patch.object(runner, "windows_has_user_skills", return_value=False))
+        self.codex_home = Path(temp.name) / "dedicated-codex"
+        self.enterContext(patch.object(runner, "windows_codex_home", return_value=self.codex_home))
         self.probe = self.enterContext(patch.object(runner.subprocess, "run", return_value=
             subprocess.CompletedProcess([], 0, b"codex-cli 0.174.0\n", b"")))
 
@@ -43,7 +46,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("project_root_markers=[]", command)
         self.assertIn("--json", command)
         self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
-        self.assertEqual('windows.sandbox="unelevated"' in command, os.name == "nt")
+        self.assertIn('approval_policy="never"', command)
+        self.assertIn('cli_auth_credentials_store="file"', command)
+        self.assertEqual('windows.sandbox="elevated"' in command, os.name == "nt")
+        self.assertNotIn('windows.sandbox="unelevated"', command)
         self.assertEqual(command[-1], "-")
 
     @patch.object(runner, "launch")
@@ -92,6 +98,9 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse((workspace / "AGENTS.md").exists())
             self.assertTrue((workspace / ".agents/skills" / self.request.skill_name / "SKILL.md").is_file())
             self.assertEqual(env["CODEX_API_KEY"], "unit-test-secret")
+            if os.name == "nt":
+                self.assertEqual(env["CODEX_HOME"], str(self.codex_home))
+                self.assertFalse(Path(env["CODEX_HOME"]).is_relative_to(workspace.parent))
             self.assertEqual(prompt, self.request.prompt)
             stdout.write_bytes(b'{"type":"thread.started","thread_id":"fixture"}\r\npartial')
             stderr.write_bytes(b"fixture unit-test-secret")
@@ -104,8 +113,11 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(first.status, "exited_zero")
         self.assertNotEqual(first.run_id, second.run_id)
         data = self.read_metadata(first)
-        self.assertEqual(data["qa_evaluation"], "not_run")
-        self.assertEqual(data["skill_loading"], "unverified")
+        self.assertEqual(first.verdict, "ERROR")
+        self.assertEqual(data["qa_evaluation"]["checks"]["cli_execution"], "NOT_OBSERVABLE")
+        self.assertEqual(data["qa_evaluation"]["trace_errors"], [2])
+        self.assertEqual(data["skill_loading"], "NOT_OBSERVABLE")
+        self.assertEqual(data["runtime_cleanup"], "removed")
         self.assertNotIn(self.request.prompt, json.dumps(data))
         self.assertNotIn("CODEX_API_KEY", self.probe.call_args.kwargs["env"])
         paths = {key: Path(value) for key, value in data["artifact_paths"].items()}
@@ -183,13 +195,80 @@ class RunnerTests(unittest.TestCase):
     def test_launch_error_preserves_opened_streams(self):
         with patch.object(runner.subprocess, "Popen", side_effect=PermissionError("fixture denial")):
             result = runner.run(self.request)
-        self.assertEqual(result.status, "unclassified_error")
+        self.assertEqual(result.status, "runner_error")
+        self.assertEqual(result.verdict, "ERROR")
         data = self.read_metadata(result)
         self.assertIn("fixture denial", data["error"])
         self.assertIn("stdout", data["artifact_paths"])
         self.assertIn("stderr", data["artifact_paths"])
         self.assertNotIn("events", data["artifact_paths"])
         self.assertNotIn("response", data["artifact_paths"])
+
+    def test_cleanup_error_preserves_completed_run_evidence(self):
+        temporary_runtime = runner.temporary_runtime
+
+        @contextmanager
+        def fail_after_cleanup(project_root):
+            with temporary_runtime(project_root) as folder:
+                yield folder
+            raise runner.RuntimeCleanupError("fixture cleanup denial")
+
+        def fixture(command, workspace, env, prompt, stdout, stderr, timeout):
+            stdout.write_bytes(b'{"type":"turn.completed"}\n')
+            stderr.touch()
+            return 0, None
+
+        with (patch.object(runner, "temporary_runtime", side_effect=fail_after_cleanup),
+              patch.object(runner, "launch", side_effect=fixture)):
+            result = runner.run(self.request)
+        self.assertEqual(result.status, "cleanup_failed")
+        data = self.read_metadata(result)
+        self.assertEqual(data["exit_code"], 0)
+        self.assertEqual(data["runtime_cleanup"], "failed")
+        self.assertEqual(data["runtime_cleanup_error"], "fixture cleanup denial")
+        self.assertEqual(Path(data["artifact_paths"]["events"]).read_bytes(), b'{"type":"turn.completed"}\n')
+
+
+class WindowsCodexHomeTests(unittest.TestCase):
+    def test_dedicated_home_is_separate_and_rejects_session_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            home = root / "qa-codex"
+            project = root / "project"
+            project.mkdir()
+            (root / "scratch").mkdir()
+            with (patch.dict(os.environ, {"PLUGIN_QA_WINDOWS_CODEX_HOME": str(home)}),
+                  patch.object(runner.tempfile, "gettempdir", return_value=str(root / "scratch"))):
+                self.assertEqual(runner.windows_codex_home(project, provision=True), home)
+                with self.assertRaisesRegex(ValueError, "Provision"):
+                    runner.windows_codex_home(project)
+                setup = home / ".sandbox"
+                setup.mkdir()
+                (setup / "setup_marker.json").touch()
+                self.assertEqual(runner.windows_codex_home(project), home)
+                with runner.temporary_runtime(project) as workspace:
+                    self.assertFalse(home.is_relative_to(workspace))
+                self.assertFalse(workspace.exists())
+                self.assertTrue(setup.exists())
+                (home / "skills").mkdir()
+                with self.assertRaisesRegex(ValueError, "Unexpected entry.*skills"):
+                    runner.windows_codex_home(project)
+
+    def test_dedicated_home_cannot_adopt_existing_or_project_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            project = root / "project"
+            project.mkdir()
+            existing = root / "existing"
+            existing.mkdir()
+            (existing / "auth.json").touch()
+            with patch.object(runner.tempfile, "gettempdir", return_value=str(root / "scratch")):
+                with patch.dict(os.environ, {"PLUGIN_QA_WINDOWS_CODEX_HOME": str(existing)}):
+                    with self.assertRaisesRegex(ValueError, "Initialize an empty"):
+                        runner.windows_codex_home(project, provision=True)
+                with patch.dict(os.environ, {"PLUGIN_QA_WINDOWS_CODEX_HOME": str(project / "qa")}):
+                    with self.assertRaisesRegex(ValueError, "must be separate"):
+                        runner.windows_codex_home(project, provision=True)
 
 
 if __name__ == "__main__":
