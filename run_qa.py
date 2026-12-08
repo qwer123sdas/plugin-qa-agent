@@ -1,21 +1,29 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from datetime import datetime, timezone
 import io
-import json
 import os
 from pathlib import Path
 import re
+import stat
+import uuid
 
 import yaml
 
 from runners.batch import run_batch
-from runners.codex_runner import RunRequest, file_manifest, redact
-from runners.integrity import PreparedInputs, json_sha256, read_regular, sha256
+from runners.codex_runner import RunRequest, file_manifest, publish_run_json, redact
+from runners.contracts import (
+    IDENTIFIER, SCHEMA_VERSION, ContractError, PlanRef, make_plan, plan_bytes, plan_id, require_fields, strict_json,
+    verify_legacy_references, verify_request,
+)
+from runners.drafting import coverage_gaps, generate_draft
+from runners.integrity import PreparedInputs, checked_path, json_sha256, read_regular, regular, sha256
+from runners.registration import SKILL_NAME, register_package
 
 
 ROOT = Path(__file__).resolve().parent
-IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
 def yaml_mapping(path: Path) -> dict:
@@ -41,6 +49,46 @@ def require_manifest(actual: dict, expected: dict, label: str) -> None:
         extra = sorted(actual.keys() - expected.keys())
         changed = sorted(key for key in actual.keys() & expected.keys() if actual[key] != expected[key])
         raise ValueError(f"{label} mismatch (missing={missing}, extra={extra}, changed={changed})")
+
+
+def load_target(target_id, root):
+    if not IDENTIFIER.fullmatch(target_id):
+        raise ValueError("Invalid target ID")
+    try:
+        path = checked_path(root, f"targets/{target_id}.yaml", stat.S_ISREG)
+    except FileNotFoundError as error:
+        raise ValueError(f"Unknown target: {target_id}") from error
+    return yaml_mapping(path)
+
+
+def metadata_directory(root, prefix):
+    config = yaml_mapping(root / "config/qa-config.yaml")
+    artifact_root = checked_path(root, config["artifact_root"], stat.S_ISDIR)
+    metadata_root = artifact_root / "metadata"
+    metadata_root.mkdir(exist_ok=True)
+    regular(metadata_root, stat.S_ISDIR)
+    directory = metadata_root / (prefix + "-" + uuid.uuid4().hex)
+    directory.mkdir()
+    return directory
+
+
+def register_target(target_id, release_id, root=ROOT):
+    directory = metadata_directory(root, "registration")
+    api_key = os.environ.get("CODEX_API_KEY")
+    checks = {}
+    record = {"registration_id": directory.name, "target_id": target_id, "checks": checks}
+    publish_run_json(directory / "registration-start.json", record, api_key)
+    try:
+        package = register_package(root, target_id, load_target(target_id, root), release_id, checks=checks)
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        publish_run_json(directory / "registration.json", {
+            **record, "status": "REJECTED", "error": str(error),
+        }, api_key)
+        print(directory / "registration.json")
+        raise
+    return publish_run_json(directory / "registration.json", {
+        **record, "status": "REGISTERED", "inventory": package.inventory,
+    }, api_key)
 
 
 def validate_case(case: object) -> None:
@@ -103,6 +151,10 @@ def names(mapping, key, pattern):
 
 
 def load_cases(path: Path, data: bytes | None = None) -> list[dict]:
+    return [case for _, case in case_rows(path, data)]
+
+
+def case_rows(path: Path, data: bytes | None = None) -> list[tuple[int, dict]]:
     cases = []
     seen = set()
     data = read_regular(path) if data is None else data
@@ -110,27 +162,46 @@ def load_cases(path: Path, data: bytes | None = None) -> list[dict]:
         if not line.strip():
             continue
         try:
-            case = json.loads(line)
+            case = strict_json(line)
             validate_case(case)
             if case["test_id"] in seen:
-                raise ValueError(f"Duplicate test ID: {case['test_id']}")
+                raise ContractError("DUPLICATE_ID", f"Duplicate test ID: {case['test_id']}")
+        except ContractError as error:
+            raise ContractError(error.code, f"{path.name}, line {number}: {error.detail}") from error
         except ValueError as error:
             raise ValueError(f"{path.name}, line {number}: {error}") from error
-        cases.append(case)
+        cases.append((number, case))
         seen.add(case["test_id"])
     if not cases:
         raise ValueError("Smoke mode requires at least one JSONL record")
     return cases
 
 
+def draft_target(target_id, skill_id, fixture_response, dataset=None, root=ROOT):
+    directory = metadata_directory(root, "draft")
+
+    def load_package():
+        try:
+            target = load_target(target_id, root)
+        except yaml.YAMLError as error:
+            raise ContractError("INVALID_TARGET", "Target configuration is not valid YAML") from error
+        return register_package(root, target_id, target)
+
+    def local_fixture(_request):
+        return read_regular(fixture_response)
+
+    try:
+        return generate_draft(root, directory, target_id, skill_id, dataset, load_package, local_fixture,
+                              case_rows, validate_case)
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError, KeyboardInterrupt):
+        terminal = directory / "generation.json"
+        print(terminal if terminal.exists() else directory / "generation-start.json")
+        raise
+
+
 def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None) -> list[RunRequest]:
-    if not IDENTIFIER.fullmatch(target_id):
-        raise ValueError("Invalid target ID")
-    target_path = root / "targets" / f"{target_id}.yaml"
-    if not target_path.is_file():
-        raise ValueError(f"Unknown target: {target_id}")
     config = yaml_mapping(root / "config/qa-config.yaml")
-    target = yaml_mapping(target_path)
+    target = load_target(target_id, root)
     if config.get("runtime_engine") != "codex-cli" or config.get("sandbox_mode") != "read-only":
         raise ValueError("The runner requires Codex CLI and read-only sandbox")
     if config.get("auto_repair_max_iterations") != 3 or config.get("auto_publish") is not False:
@@ -141,37 +212,19 @@ def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None)
     timeout = config.get("timeout_seconds")
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("timeout_seconds must be a positive integer")
-    if target.get("target_id") != target_id:
-        raise ValueError("Target ID does not match its configuration filename")
     skill_name = target["skill_name"]
-    if not isinstance(skill_name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill_name):
+    if not isinstance(skill_name, str) or not SKILL_NAME.fullmatch(skill_name):
         raise ValueError("Invalid Skill name")
     if target.get("invocation") != {"mode": "explicit_skill", "method": "codex_dollar_mention"}:
         raise ValueError("Unsupported explicit Skill invocation configuration")
 
-    source = inside(root, target["original_source"])
-    metadata_path = inside(root, target["source_metadata"])
-    metadata_bytes = read_regular(metadata_path)
-    metadata = json.loads(metadata_bytes.decode("utf-8-sig"))
-    if metadata["plugin"]["name"] != target_id or inside(root, metadata["source"]["package_path"]) != source:
-        raise ValueError("Source metadata does not match target configuration")
-    verification = metadata["verification"]
-    if verification["hash_algorithm"] != "SHA-256" or verification["matches_registered_release"] is not True:
-        raise ValueError("Source metadata does not identify a verified SHA-256 snapshot")
-    expected = {item["path"]: (item["size_bytes"], item["sha256"]) for item in metadata["files"]}
-    if len(expected) != len(metadata["files"]):
-        raise ValueError("Duplicate source manifest entries")
-    actual = file_manifest(source)
-    require_manifest(actual, expected, "Original package")
-    entry = inside(source, verification["skill_entry_point"])
-    if entry.name != "SKILL.md" or entry.parent.name != skill_name or not entry.is_file():
+    package = register_package(root, target_id, target)
+    source = package.source
+    entries = {skill["skill_id"]: skill["entry_point"]["path"] for skill in package.inventory["skills"]}
+    if skill_name not in entries:
         raise ValueError("Source entry point does not match the configured Skill")
-    prefix = entry.parent.relative_to(source).as_posix() + "/"
-    entry_files = {key.removeprefix(prefix): value for key, value in actual.items() if key.startswith(prefix)}
-    for reference in verification["declared_reference_documents"]:
-        reference_path = inside(source, reference)
-        if not reference_path.is_file() or not reference_path.is_relative_to(entry.parent):
-            raise ValueError("Declared references must be shipped inside the runtime Skill tree")
+    prefix = entries[skill_name].removesuffix("SKILL.md")
+    entry_files = {key.removeprefix(prefix): value for key, value in package.manifest.items() if key.startswith(prefix)}
 
     workspace_root = inside(root, config["workspace_root"])
     workspace = inside(root, target["runtime_workspace"])
@@ -184,13 +237,13 @@ def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None)
         raise ValueError("Selected dataset must be within datasets/")
     dataset_bytes = read_regular(dataset_path)
     cases = load_cases(dataset_path, dataset_bytes)
+    reference_root = source.relative_to(root).as_posix()
+    reference_manifest = {f"{reference_root}/{name}": value for name, value in package.manifest.items()}
     for case in cases:
         if case.get("target_id", target_id) != target_id or case.get("skill_name", skill_name) != skill_name:
             raise ValueError(f"Case {case['test_id']} does not match the selected target and Skill")
-    if not isinstance(metadata["plugin"]["version"], str) or not metadata["plugin"]["version"]:
-        raise ValueError("Missing Plugin version")
-    source_hash = json_sha256(actual)
-    metadata_sha256 = sha256(metadata_bytes)
+        verify_legacy_references(root, case["expected"]["source_requirement_references"], reference_manifest)
+    source_hash = package.inventory["manifest_sha256"]
     dataset_sha256 = sha256(dataset_bytes)
     return [RunRequest(
         project_root=root, artifact_root=inside(root, config["artifact_root"]),
@@ -199,10 +252,10 @@ def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None)
         test_id=case["test_id"], skill_name=skill_name, skill_copy=skill_copy,
         skill_manifest=entry_files, source_hash=source_hash,
         prompt=f"${skill_name}\n\n{case['input']}",
-        plugin_name=metadata["plugin"]["display_name"], plugin_version=metadata["plugin"]["version"],
+        plugin_name=package.display_name, plugin_version=package.inventory["plugin_version"],
         source_root=source, invocation_mode=case["invocation"],
         prepared_inputs=PreparedInputs(
-            expected, metadata_path, metadata_sha256, dataset_path, dataset_sha256,
+            package.manifest, package.metadata_path, package.metadata_sha256, dataset_path, dataset_sha256,
             sha256(case["input"].encode("utf-8")), json_sha256(case["expected"]),
         ),
         required_tools=tuple(case.get("required_tools", ())),
@@ -223,15 +276,100 @@ def prepare(target_id: str, root: Path = ROOT) -> RunRequest:
     return prepare_cases(target_id, root)[0]
 
 
+def build_plan(target_id, root, dataset, spec):
+    requests = prepare_cases(target_id, root, dataset)
+    prepared = requests[0].prepared_inputs
+    data = read_regular(prepared.dataset_path)
+    if sha256(data) != prepared.dataset_sha256:
+        raise ContractError("DATASET_CHANGED", "Dataset bytes changed during preparation")
+    body = make_plan(spec, requests, case_rows(prepared.dataset_path, data))
+    return body, requests
+
+
+def freeze_plan(target_id, dataset, spec_path, output, root=ROOT):
+    spec = strict_json(read_regular(spec_path))
+    require_fields(spec, ("schema_version", "approved_at", "requirements", "cases"))
+    body, requests = build_plan(target_id, root, dataset, spec)
+    covered = {assertion["requirement_id"] for case, request in zip(body["cases"], requests, strict=True)
+               if not request.skip_reason for assertion in case["assertions"]}
+    gaps = coverage_gaps(spec["requirements"], covered)
+    if gaps:
+        raise ContractError("REQUIRED_COVERAGE_GAP", ", ".join(gaps))
+    body["frozen_at"] = datetime.now(timezone.utc).isoformat()
+    data = plan_bytes(body)
+    # An approved plan is never updated in place.
+    with output.open("xb") as file:
+        file.write(data)
+    return PlanRef(SCHEMA_VERSION, plan_id(body), output, sha256(data))
+
+
+def prepare_plan(target_id, path, approved_id, root=ROOT):
+    ref = PlanRef(SCHEMA_VERSION, approved_id, path.absolute(), sha256(read_regular(path)))
+    body = ref.read()
+    if body["target_id"] != target_id:
+        raise ContractError("BROKEN_REFERENCE", "Frozen plan target does not match")
+    current, requests = build_plan(target_id, root, body["dataset"], body["spec"])
+    if plan_bytes({**current, "frozen_at": body["frozen_at"]}) != plan_bytes(body):
+        previous = {case["test_id"]: case["expected_sha256"] for case in body["cases"]}
+        for case in current["cases"]:
+            if case["test_id"] in previous and case["expected_sha256"] != previous[case["test_id"]]:
+                raise ContractError("EXPECTATIONS_CHANGED", case["test_id"])
+        code = "DATASET_CHANGED" if body["dataset_sha256"] != current["dataset_sha256"] else "PLAN_CHANGED"
+        raise ContractError(code, "Current inputs differ from the frozen plan")
+    bound = [replace(request, plan_ref=ref) for request in requests]
+    for request in bound:
+        verify_request(request)
+    return bound
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run a Codex Runtime smoke dataset.")
+    parser = argparse.ArgumentParser(description="Register a package, generate a QA draft or run a smoke dataset.")
     parser.add_argument("--target", required=True, help="Target configuration ID")
-    parser.add_argument("--mode", required=True, choices=("smoke",))
+    parser.add_argument("--mode", required=True, choices=("smoke", "register", "draft"))
+    parser.add_argument("--release-id", help="Expected release identifier for local registration")
     parser.add_argument("--dataset", help="Override the smoke JSONL with a project path under datasets/")
+    parser.add_argument("--skill", help="Inventoried Skill to use in draft mode")
+    parser.add_argument("--fixture-response", type=Path, help="Local JSON response for the draft generator")
+    parser.add_argument("--regression-dataset", help="Project-relative JSONL with existing cases for draft mode")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--freeze-plan", type=Path, metavar="OUTPUT", help="Freeze an approved plan without running")
+    operation.add_argument("--plan", type=Path, help="Run a previously frozen plan")
+    parser.add_argument("--plan-spec", type=Path, help="Approved requirement and assertion bindings for --freeze-plan")
+    parser.add_argument("--plan-id", help="Approved plan ID required with --plan")
     args = parser.parse_args()
+    draft_options = (args.skill, args.fixture_response, args.regression_dataset)
+    plan_options = (args.dataset, args.freeze_plan, args.plan, args.plan_spec, args.plan_id)
+    if args.mode == "draft":
+        if not args.skill or not args.fixture_response or any(plan_options) or args.release_id is not None:
+            parser.error("--mode draft requires --skill and --fixture-response and accepts no plan or runtime options")
+    elif any(value is not None for value in draft_options):
+        parser.error("--skill, --fixture-response and --regression-dataset require --mode draft")
+    if args.mode == "register":
+        if not args.release_id or any(plan_options):
+            parser.error("--mode register requires --release-id and accepts no runtime or plan options")
+    elif args.mode == "smoke" and args.release_id is not None:
+        parser.error("--release-id requires --mode register")
+    if bool(args.freeze_plan) != bool(args.plan_spec) or bool(args.plan) != bool(args.plan_id):
+        parser.error("--freeze-plan requires --plan-spec, and --plan requires --plan-id")
+    if args.plan and args.dataset:
+        parser.error("--plan selects its own dataset")
     try:
-        requests = prepare_cases(args.target, dataset=args.dataset)
+        if args.mode == "register":
+            print(register_target(args.target, args.release_id))
+            return 0
+        if args.mode == "draft":
+            print(draft_target(args.target, args.skill, args.fixture_response, args.regression_dataset))
+            return 0
+        if args.freeze_plan:
+            reference = freeze_plan(args.target, args.dataset, args.plan_spec, args.freeze_plan)
+            print(reference.plan_id)
+            print(reference.sha256)
+            return 0
+        requests = (prepare_plan(args.target, args.plan, args.plan_id) if args.plan else
+                    prepare_cases(args.target, dataset=args.dataset))
         report, path = run_batch(requests)
+    except KeyboardInterrupt:
+        return 130
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         message = redact(str(error).encode("utf-8"), os.environ.get("CODEX_API_KEY")).decode("utf-8")
         parser.exit(2, f"qa error: {message}\n")

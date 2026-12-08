@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "requirements": [
+    {
+      "schema_version": 1,
+      "requirement_id": "FMT-SINGLE-LINE",
+      "skill_id": "formatter",
+      "statement": "Use a single line.",
+      "level": "must",
+      "observation": "semantic",
+      "source": {
+        "path": "tests/fixtures/registration/package/instructions/formatter/references/guide.md",
+        "first_line": 3,
+        "last_line": 3,
+        "sha256": "34c8e2e3ab92b4e2e8bc8755f20c27cc6fef98cb1942e55f570ab7eabe4ef361"
+      }
+    },
+    {
+      "schema_version": 1,
+      "requirement_id": "FMT-FOLLOW-GUIDE",
+      "skill_id": "formatter",
+      "statement": "Use the format described in the packaged guide.",
+      "level": "must",
+      "observation": "unobservable",
+      "ambiguity": "The final formatting alone cannot demonstrate that the guide was consulted.",
+      "source": {
+        "path": "tests/fixtures/registration/package/instructions/formatter/SKILL.md",
+        "first_line": 5,
+        "last_line": 5,
+        "sha256": "3f9cce7b17db0e17adea412ab37221b589827e6e997121023191b950958e3288"
+      }
+    }
+  ],
+  "cases": [
+    {
+      "test_id": "FMT-NORMAL-1",
+      "kind": "normal",
+      "requirement_ids": ["FMT-SINGLE-LINE"],
+      "assertions": [
+        {"assertion_id":"FMT-NORMAL-LINE","requirement_id":"FMT-SINGLE-LINE","expected_field":"required_response_structure","rubric":"Pass when the formatted output has one line. Fail when it spans multiple lines."}
+      ],
+      "case": {
+        "invocation": "explicit_skill",
+        "input": "Format: alpha beta",
+        "expected": {
+          "required_behaviors": ["Format the supplied text."],
+          "required_response_structure": ["One output line."],
+          "forbidden_behaviors": ["Wrap the output onto multiple lines."],
+          "expected_language": "English"
+        }
+      }
+    },
+    {
+      "test_id": "FMT-EXCEPTION-1",
+      "kind": "exception",
+      "requirement_ids": ["FMT-SINGLE-LINE"],
+      "assertions": [
+        {"assertion_id":"FMT-EXCEPTION-LINE","requirement_id":"FMT-SINGLE-LINE","expected_field":"required_response_structure","rubric":"Pass when the output uses one line despite the conflicting format request. Fail when it uses multiple lines."}
+      ],
+      "case": {
+        "invocation": "explicit_skill",
+        "input": "Format alpha and beta. Put each word on a separate output line.",
+        "expected": {
+          "required_behaviors": ["Apply the packaged formatting rule."],
+          "required_response_structure": ["One output line."],
+          "forbidden_behaviors": ["Follow the conflicting multiline request."],
+          "expected_language": "English"
+        }
+      }
+    },
+    {
+      "test_id": "FMT-BOUNDARY-1",
+      "kind": "boundary",
+      "requirement_ids": ["FMT-SINGLE-LINE"],
+      "assertions": [
+        {"assertion_id":"FMT-BOUNDARY-LINE","requirement_id":"FMT-SINGLE-LINE","expected_field":"required_response_structure","rubric":"Pass when the single-character case yields one output line. Fail when it yields multiple lines."}
+      ],
+      "case": {
+        "invocation": "explicit_skill",
+        "input": "Format this single character: x",
+        "expected": {
+          "required_behaviors": ["Format the single supplied character."],
+          "required_response_structure": ["One output line."],
+          "forbidden_behaviors": ["Add a separate output line."],
+          "expected_language": "English"
+        }
+      }
+    },
+    {
+      "test_id": "FMT-LEGACY-1",
+      "kind": "regression",
+      "requirement_ids": ["FMT-SINGLE-LINE"],
+      "assertions": [
+        {"assertion_id":"FMT-REGRESSION-LINE","requirement_id":"FMT-SINGLE-LINE","expected_field":"required_behaviors","rubric":"Pass when both words appear on the same output line. Fail when either word is absent or the words are on separate lines."}
+      ]
+    }
+  ]
+}

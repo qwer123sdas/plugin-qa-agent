@@ -1,0 +1,3 @@
+target_id: inventory-fixture
+original_source: tests/fixtures/registration/package
+source_metadata: tests/fixtures/registration/source-metadata.json

@@ -9,8 +9,10 @@ from pathlib import Path
 import sys
 import uuid
 
-from . import codex_runner as runner, preflight
+from . import attempt_evidence, codex_runner as runner, preflight
+from .contracts import ContractError, verify_request
 from .qa_evidence import UNKNOWN, evaluate
+from .recovery import LaunchBlocked, launch_gate
 
 
 STATUSES = ("PASS", "FAIL", "BLOCKED", "ERROR", "INCONCLUSIVE", "SKIPPED")
@@ -19,12 +21,12 @@ COMMON_RUNTIME_BLOCKERS = {
     "authentication_failed", "authentication_unavailable", "usage_limited", "executable_missing",
     "unsupported_cli_version", "version_probe_timeout", "isolation_unavailable", "environment_unavailable",
     "infrastructure_error", "integrity_failed", "integrity_blocked",
+    "launch_blocked",
 }
 
 
 def write_json(path, value):
-    return runner.save_artifact(path, (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-                                os.environ.get("CODEX_API_KEY"))
+    return runner.publish_run_json(path, value, os.environ.get("CODEX_API_KEY"))
 
 
 def unrun(request, status, reason):
@@ -40,6 +42,16 @@ def unrun(request, status, reason):
     if status == "BLOCKED":
         evaluation["checks"]["environment"] = "BLOCKED"
     execution_status = "runner_error" if status == "ERROR" else "not_run"
+    profile = runner.publish_run_json(
+        directory / "run-profile.json",
+        attempt_evidence.profile(request, run_id, os.environ.get("PLUGIN_QA_CAPTURE_TELEMETRY") == "1"),
+        os.environ.get("CODEX_API_KEY"),
+    )
+    integrity = dict.fromkeys(INTEGRITY_FIELDS, "BLOCKED")
+    index = attempt_evidence.index(request, run_id, checks=evaluation["checks"], integrity=integrity,
+                                   result={"execution_status": execution_status, "exit_code": None,
+                                           "termination_confirmed": None, "qa_verdict": status})
+    index_path = runner.publish_run_json(directory / "evidence-index.json", index, os.environ.get("CODEX_API_KEY"))
     write_json(path, {
         "run_id": run_id, "target_id": request.target_id, "test_id": request.test_id,
         "batch_id": request.batch_id, "attempt": request.attempt,
@@ -47,9 +59,13 @@ def unrun(request, status, reason):
         "launch_attempted": UNKNOWN if status == "ERROR" else False,
         "qa_evaluation": evaluation, "reason": reason, "token_usage": UNKNOWN,
         "runtime_qa": "BLOCKED",
-        "integrity": {**dict.fromkeys(INTEGRITY_FIELDS, "BLOCKED"),
+        "integrity": {**integrity,
                       "evidence_gaps": ["Runtime did not run; see reason"]},
-        "artifact_paths": {"metadata": str(path)},
+        "artifact_paths": {"metadata": str(path), "profile": profile, "evidence_index": index_path},
+        "first_run_id": index["first_run_id"], "previous_run_id": request.previous_run_id,
+        "evidence_collection": index["collection_status"], "termination_confirmed": None,
+        **({"schema_version": request.plan_ref.schema_version, "plan_ref": request.plan_ref.record(),
+            "plan_check": {"status": UNKNOWN}} if request.plan_ref else {}),
     })
     return runner.RunResult(run_id, execution_status, path, status)
 
@@ -57,6 +73,8 @@ def unrun(request, status, reason):
 def blockers(request, checks, common):
     if common:
         return common
+    if checks.get("skill_discovery", {}).get("status") == "BLOCKED":
+        return ["skill_discovery"]
     if request.required_platform and request.required_platform != sys.platform:
         return ["required_platform:" + request.required_platform]
     if request.network_required and checks["sandbox_network"]["status"] != "PASS":
@@ -69,20 +87,36 @@ def blockers(request, checks, common):
 
 
 def evidence(result):
-    metadata = json.loads(result.metadata_path.read_bytes())
+    try:
+        metadata = json.loads(result.metadata_path.read_bytes())
+    except (OSError, ValueError):
+        metadata = {}
+    directory = result.metadata_path.parent
     integrity = {name: metadata.get("integrity", {}).get(name, "BLOCKED") for name in INTEGRITY_FIELDS}
-    terminal_only = result.metadata_path.name == "integrity-end.json"
+    terminal_only = result.metadata_path.name != "run_metadata.json" or not metadata
     if terminal_only:
         integrity["evidence_completeness"] = "BLOCKED"
+    paths = {**metadata.get("artifact_paths", {}), "metadata": str(result.metadata_path)}
+    for kind, name in (("profile", "run-profile.json"), ("evidence_index", "evidence-index.json"),
+                       ("evidence_start", "evidence-start.json")):
+        if (path := directory / name).is_file():
+            paths[kind] = str(path)
     return {
-        "run_id": result.run_id, "execution_status": result.status, "verdict": result.verdict,
-        "artifact_paths": {**metadata.get("artifact_paths", {}), "metadata": str(result.metadata_path)},
+        "run_id": result.run_id, "execution_status": result.status,
+        "verdict": "ERROR" if terminal_only else result.verdict,
+        "artifact_paths": paths,
+        "exit_code": metadata.get("exit_code"),
+        "termination_confirmed": metadata.get("termination_confirmed"),
+        "evidence_collection": metadata.get("evidence_collection", UNKNOWN),
         "token_usage": metadata.get("token_usage", UNKNOWN),
         "launch_attempted": metadata.get("launch_attempted", False),
         "warnings": metadata.get("qa_evaluation", {}).get("warnings", []),
         "reason": ("Run metadata could not be published; the terminal integrity record was preserved"
-                   if terminal_only else metadata.get("reason")),
+                   if result.metadata_path.name == "integrity-end.json" else
+                   "Run metadata unavailable" if terminal_only else
+                   metadata.get("reason", metadata.get("error") or metadata.get("qa_evaluation", {}).get("reason"))),
         "runtime_qa": metadata.get("runtime_qa", "BLOCKED"),
+        **({"plan_check": metadata["plan_check"]} if "plan_check" in metadata else {}),
         **integrity,
     }
 
@@ -125,17 +159,29 @@ def run_batch(requests):
     started = datetime.now(timezone.utc)
     batch_id = "batch-" + uuid.uuid4().hex
     base = requests[0]
+    for request in requests:
+        if request.plan_ref != base.plan_ref:
+            raise ContractError("PLAN_CHANGED", "Batch requests must share one approved plan")
+        verify_request(request)
     batch_dir = base.artifact_root / "metadata" / batch_id
     batch_dir.mkdir(parents=True, exist_ok=False)
     needed_env = {name for request in requests for name in request.required_env}
-    checks = preflight.inspect(base, batch_dir, needed_env)
+    recovery_blockers = []
+    try:
+        with launch_gate(batch_dir.parent):
+            checks = preflight.inspect(base, batch_dir, needed_env)
+    except LaunchBlocked as error:
+        checks = {name: preflight.result(UNKNOWN, "Preflight did not run") for name in preflight.COMMON_CHECKS}
+        checks["process_quiescence"] = preflight.result("BLOCKED", str(error))
+        recovery_blockers = ["process_quiescence"]
     write_json(batch_dir / "preflight.json", checks)
-    common = [name for name in preflight.COMMON_CHECKS if checks[name]["status"] != "PASS"]
+    common = recovery_blockers or [name for name in preflight.COMMON_CHECKS if checks[name]["status"] != "PASS"]
     cases = []
     interrupted = False
     for request in requests:
         attempts = []
-        request = replace(request, batch_id=batch_id)
+        request = replace(request, batch_id=batch_id,
+                          skill_discovery=checks.get("skill_discovery", {}).get("status", UNKNOWN))
         blocked = blockers(request, checks, common)
         if request.skip_reason:
             attempts.append(evidence(unrun(request, "SKIPPED", request.skip_reason)))
@@ -143,20 +189,25 @@ def run_batch(requests):
             attempts.append(evidence(unrun(request, "BLOCKED", blocked)))
         else:
             for attempt in range(1, request.max_attempts + 1):
-                current = replace(request, attempt=attempt)
+                current = replace(request, attempt=attempt,
+                                  first_run_id=attempts[0]["run_id"] if attempts else None,
+                                  previous_run_id=attempts[-1]["run_id"] if attempts else None)
                 try:
                     outcome = runner.run(current)
                     record = evidence(outcome)
                 except (OSError, ValueError) as error:
                     outcome = unrun(current, "ERROR", f"Runner evidence error: {error}")
                     record = evidence(outcome)
+                record.update(first_run_id=current.first_run_id or outcome.run_id, previous_run_id=current.previous_run_id)
                 attempts.append(record)
                 if outcome.status in COMMON_RUNTIME_BLOCKERS:
                     common = [f"runtime:{outcome.status}"]
+                if record["termination_confirmed"] is False:
+                    common = ["process_quiescence"]
                 if outcome.status == "interrupted":
                     interrupted = True
                     common = ["batch_interrupted"]
-                if (common or outcome.status not in request.retry_on or outcome.verdict != "BLOCKED"
+                if (common or outcome.status not in request.retry_on or record["verdict"] != "BLOCKED"
                         or any(record[name] == "FAIL" for name in INTEGRITY_FIELDS)):
                     break
         cases.append({"test_id": request.test_id, "verdict": attempts[-1]["verdict"], "attempts": attempts})
@@ -193,6 +244,9 @@ def run_batch(requests):
                         "attempts_with_unknown_launch": unobserved_launches},
         "cost": UNKNOWN,
     }
+    if base.plan_ref:
+        report["schema_version"] = base.plan_ref.schema_version
+        report["plan_ref"] = base.plan_ref.record()
     json_path = batch_dir / "batch.json"
     write_json(json_path, report)
     runner.save_artifact(batch_dir / "report.md", markdown_report(report).encode("utf-8"), os.environ.get("CODEX_API_KEY"))

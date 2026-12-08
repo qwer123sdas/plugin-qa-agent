@@ -2,6 +2,8 @@
 
 import re
 
+from .contracts import Axis
+
 
 UNKNOWN = "NOT_OBSERVABLE"
 EXECUTABLE = re.compile(r'^\s*(?:"([^"]+)"|\x27([^\x27]+)\x27|([^\s]+))')
@@ -129,14 +131,14 @@ def evaluate(events, execution_status, skill_loading, response, required_tools, 
     expected, assertions = expectation_result(response, response_status, response_contains, response_excludes)
 
     checks = {
-        "cli_execution": cli,
-        "skill_injection": skill_loading,
-        "required_tools": required,
-        "optional_tools": optional,
-        "final_response": response_status,
-        "expected_behavior": expected,
-        "semantic_expectations": UNKNOWN,
-        "environment": environment,
+        Axis.CLI: cli,
+        Axis.INJECTION: skill_loading,
+        Axis.REQUIRED_TOOLS: required,
+        Axis.OPTIONAL_TOOLS: optional,
+        Axis.RESPONSE: response_status,
+        Axis.EXPECTED: expected,
+        Axis.SEMANTIC: UNKNOWN,
+        Axis.ENVIRONMENT: environment,
     }
     evidence = [cli, skill_loading, response_status, checks["expected_behavior"], *required.values()]
     system_error = bool(trace_errors) or execution_status in {

@@ -24,3 +24,5 @@ credentials.json
 !/reports/.gitkeep
 !/reports/runtime-poc-report.md
 !/reports/step5-runtime-qa.md
+!/reports/step6-3-draft-generation.md
+!/reports/step6-4-execution-evidence.md

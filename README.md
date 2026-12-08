@@ -96,3 +96,40 @@ The command writes `preflight.json`, `batch.json`, and `report.md` under `artifa
 Batch exit codes are `0` when at least one case passed and all other cases passed or were explicitly skipped, `1` for other completed batches without errors, `2` for errors or invalid input, and `130` for interruption during a case.
 
 Run `python -B -m unittest discover -s tests -v` for unit tests and the STEP 4 replay when local STEP 4 artifacts are present. The [STEP 5 report](reports/step5-runtime-qa.md) records separate results for fixtures, preserved traces, and live Runtime QA.
+
+See the [STEP 6.1 contract](docs/step6-1-contract.md) for plan approval, offline freezing, hash checks, and historical evidence replay.
+
+## STEP 6.2 local registration
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode register --release-id pluginrel_6b1218fff83081918f9139ea875987cf
+python -B run_qa.py --target inventory-fixture --mode register --release-id pluginrel_00000000000000000000000000000001
+```
+
+Registration reads `original_source` and `source_metadata` from `targets/<id>.yaml`. Supply the release ID from the approved local baseline. Registration checks its format and exact match with the snapshot metadata, then compares every package path, size, and SHA-256 to the recorded manifest. The package, metadata, and target paths must stay within their configured roots without links or reparse points. Package paths use forward slashes.
+
+The inventory lists the Plugin manifests, each `SKILL.md` directly under an individual Skill directory, declared reference documents and assets, and the full file manifest. It discovers Skills under the manifest's `skills` directory or under `skills/` by default. Reference sources come from `verification.declared_reference_documents` in the snapshot metadata. The inventory includes package-relative paths and raw file digests. Skill Markdown is treated as data.
+
+The command returns 0 and prints the path to `artifacts/metadata/registration-<id>/registration.json` on success. Rejected registrations return 2 with a diagnostic and preserve the checks that were reached. Each attempt uses a new evidence directory. The operation is offline and leaves the source package and metadata in place. The test fixture exercises static registration with two Skills and one declared reference. Smoke mode uses the same package verification before preparing its configured Skill.
+
+## STEP 6.3 local QA drafts
+
+```powershell
+python -B run_qa.py --target inventory-fixture --mode draft --skill formatter --fixture-response tests/fixtures/drafting/formatter-response.json --regression-dataset tests/fixtures/drafting/regression.jsonl
+```
+
+Draft mode verifies the registered snapshot and selects one Skill. The local adapter interface receives credential-filtered, line-numberable text from the selected Skill and its inventoried reference documents, plus existing regression IDs, source locations and hashes if a project-relative regression JSONL is supplied. Source text is treated as untrusted data. The CLI fixture adapter reads a JSON response from disk without a model call.
+
+The response uses the STEP 6.1 requirement and assertion fields. Include one or more normal, exception and boundary cases, plus a regression case when a regression dataset is supplied. For each new case, supply its binding and a nested `case` with `invocation`, `input` and `expected`. Draft mode derives the required source locations from the linked requirements. Each assertion must name a populated expectation field and include a rubric. For a regression case, supply the original test ID and binding. The output points to the existing dataset row using its input and expectation hashes.
+
+Each attempt writes a start marker under `artifacts/metadata/draft-<id>/`. A validated response returns 0 and writes a `DRAFT` receipt in `generation.json` with the case links, rubrics, ambiguities and required coverage gaps. Invalid responses return 2 with a `REJECTED` receipt. A handled interruption returns 130 and records `INTERRUPTED`. A hard stop during generation can leave only the start marker.
+
+Every draft requires review and a separate STEP 6.1 approval before execution. The draft receipt cannot be supplied as a plan or approval spec. Freezing requires assertion coverage for every `must` and `forbidden` requirement through at least one non-skipped case. Requirements marked `unobservable` remain gaps. The fixture deliberately reports one gap. See the [STEP 6.3 verification report](reports/step6-3-draft-generation.md).
+
+## STEP 6.4 execution evidence
+
+Smoke and approved-plan batches write `run-profile.json` and `evidence-index.json` under `artifacts/metadata/<run-id>/`. The index uses STEP 6.1 artifact-relative references with byte lengths, SHA-256, and collection states. It links the process exit, QA verdict, integrity checkpoints, captured output, and Skill evidence. Batch preflight records a local `skills/list` observation for the staged Skill. The run records same-attempt injection evidence from telemetry. To collect it, set `PLUGIN_QA_CAPTURE_TELEMETRY=1`. A zero CLI exit with a missing injection signal remains inconclusive when the other checks pass.
+
+Before inference, the runner writes `evidence-start.json` and a launch reservation. The artifact root permits another launch only after the previous reservation has a durable, confirmed process-exit checkpoint. A hard stop can leave a pending record and block subsequent batches using that root. Confirmed timeouts follow the existing dataset retry policy. The retry gets a new run ID with links to the first and previous attempts. Each attempt retains its own evidence.
+
+See the [STEP 6.4 verification report](reports/step6-4-execution-evidence.md).

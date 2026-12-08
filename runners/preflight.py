@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import shutil
 import subprocess
 import tempfile
 from threading import Thread
@@ -70,6 +71,21 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
                 raise RuntimeError("Codex app-server rejected initialize")
             rpc(process, lines, "initialized")
             checks["sandbox_engine"] = result("PASS", "Codex app-server initialized with the QA settings")
+            try:
+                reply = rpc(process, lines, "skills/list", {"cwds": [str(workspace)], "forceReload": True}, 5)
+                locations = reply["result"]["data"]
+                skills = [skill for location in locations for skill in location["skills"]]
+                errors = sum(len(location["errors"]) for location in locations)
+                staged = workspace / ".agents" / "skills" / request.skill_name / "SKILL.md"
+                found = any(skill["name"] == request.skill_name and skill["enabled"] is True
+                            and Path(skill["path"]).resolve() == staged.resolve() for skill in skills)
+                checks["skill_discovery"] = {
+                    **result("PASS" if found and len(skills) == 1 and not errors else "BLOCKED",
+                             "App-server skills/list checked the enabled staged Skill and additional entries"),
+                    "listed_count": len(skills), "error_count": errors, "staged_skill_found": found,
+                }
+            except (Empty, OSError, ValueError, TypeError, RuntimeError, KeyError):
+                checks["skill_discovery"] = result(UNKNOWN, "App-server Skill discovery evidence unavailable")
             if os.name != "nt":
                 return
             system = Path(env["SYSTEMROOT"]) / "System32"
@@ -147,6 +163,7 @@ def inspect(request, batch_dir, needed_env):
         with runner.temporary_runtime(request.project_root) as session:
             workspace = session / "workspace"
             workspace.mkdir()
+            shutil.copytree(request.skill_copy, workspace / ".agents" / "skills" / request.skill_name, symlinks=True)
             (workspace / "preflight.txt").write_text(MARKER + "\n", encoding="ascii")
             home = session / "home"
             for name in ("codex", "tmp", "appdata", "localappdata"):

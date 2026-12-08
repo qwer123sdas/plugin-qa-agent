@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 
@@ -30,6 +31,32 @@ def regular(path: Path, is_type):
     info = path.lstat()
     if not is_type(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise SnapshotViolation("Expected a regular path without links or reparse points")
+    return info
+
+
+def relative_parts(location):
+    parts = location.split("/") if isinstance(location, str) else ()
+    if not parts or any(
+        part in ("", ".", "..") or re.search(r'[\\:*?"<>|\x00-\x1f]', part)
+        or part.endswith((".", " "))
+        for part in parts
+    ):
+        raise SnapshotViolation("Invalid package-relative or project-relative path")
+    return parts
+
+
+def checked_path(root, location, is_type):
+    parts = relative_parts(location)
+    regular(root, stat.S_ISDIR)
+    path = root
+    for part in parts[:-1]:
+        path /= part
+        regular(path, stat.S_ISDIR)
+    path /= parts[-1]
+    info = regular(path, is_type)
+    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise SnapshotViolation("Unexpected hard link")
+    return path
 
 
 def read_regular(path: Path) -> bytes:
@@ -53,6 +80,8 @@ def file_manifest(root: Path) -> dict[str, tuple[int, str]]:
             if stat.S_ISDIR(info.st_mode):
                 walk(path)
             else:
+                if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                    raise SnapshotViolation("Unexpected hard link")
                 data = read_regular(path)
                 files[path.relative_to(root).as_posix()] = (len(data), sha256(data))
 
@@ -121,6 +150,21 @@ class RunIntegrity:
         prefix = f".agents/skills/{request.skill_name}/"
         self.workspace_manifest = {prefix + key: value for key, value in request.skill_manifest.items()}
 
+    @staticmethod
+    def source_snapshot(root, source_root, source_manifest, metadata_path, metadata_sha256):
+        def read_source():
+            path = checked_path(root, source_root.relative_to(root).as_posix(), stat.S_ISDIR)
+            return file_manifest(path)
+
+        def read_metadata():
+            path = checked_path(root, metadata_path.relative_to(root).as_posix(), stat.S_ISREG)
+            return sha256(read_regular(path))
+
+        return {
+            "source": observe(read_source, source_manifest, manifest=True),
+            "metadata": observe(read_metadata, metadata_sha256),
+        }
+
     def project(self):
         request = self.request
         prepared = request.prepared_inputs
@@ -128,8 +172,8 @@ class RunIntegrity:
             return {name: unavailable("Prepared input digests are missing")
                     for name in ("source", "metadata", "dataset", "workspace_skill")}
         return {
-            "source": observe(lambda: file_manifest(request.source_root), prepared.source_manifest, manifest=True),
-            "metadata": observe(lambda: sha256(read_regular(prepared.metadata_path)), prepared.metadata_sha256),
+            **self.source_snapshot(request.project_root, request.source_root, prepared.source_manifest,
+                                   prepared.metadata_path, prepared.metadata_sha256),
             "dataset": observe(lambda: sha256(read_regular(prepared.dataset_path)), prepared.dataset_sha256),
             "workspace_skill": observe(lambda: file_manifest(request.skill_copy), request.skill_manifest,
                                        manifest=True),
@@ -188,17 +232,17 @@ class RunIntegrity:
             self.checkpoint("pre-cleanup", workspace=self.pre_cleanup)
 
     def finish(self, *, launch_attempted, execution_status, exit_code, termination, runtime_cleanup,
-               runtime_cleanup_error, error, artifacts, output_errors):
+               runtime_cleanup_error, error, artifacts, output_errors, plan_check=None, termination_confirmed=None):
         after = self.project()
         phases = [self.before, after]
         if self.pre_launch_project is not None:
             phases.append(self.pre_launch_project)
         original = verdict([phase[name] for phase in phases for name in ("source", "metadata")])
-        process_stable = termination not in {"tree_termination_unconfirmed", "parent_termination_only"} and (
-            execution_status != "interrupted"
-        )
+        process_stable = not launch_attempted or termination_confirmed is True
         runtime_checks = [phase[name] for phase in phases for name in ("workspace_skill", "dataset")]
         runtime_checks += [self.staged, self.pre_launch, self.pre_cleanup]
+        if plan_check and plan_check["status"] == "FAIL":
+            runtime_checks.append(plan_check)
         runtime = verdict([*runtime_checks, {"status": "PASS" if process_stable else UNKNOWN}])
         evidence_gaps = [*self.errors.values(), *output_errors]
         observations = [(name, observed) for phase in phases for name, observed in phase.items()]
@@ -226,11 +270,15 @@ class RunIntegrity:
             "pre_launch": self.pre_launch, "pre_launch_project": self.pre_launch_project,
             "pre_cleanup": self.pre_cleanup, "checkpoints": dict(self.paths),
         }
+        plan = {}
+        if self.request.plan_ref is not None:
+            plan = {"plan_ref": self.request.plan_ref.record(), "plan_check": plan_check}
+            result.update(plan)
         if not self.checkpoint(
             "end", integrity=result, execution_status=execution_status, exit_code=exit_code,
             termination=termination, runtime_cleanup=runtime_cleanup, runtime_cleanup_error=runtime_cleanup_error,
-            launch_attempted=launch_attempted, error=error,
-            artifact_paths={key: value for key, value in artifacts.items() if key != "metadata"},
+            launch_attempted=launch_attempted, error=error, termination_confirmed=termination_confirmed,
+            artifact_paths={key: value for key, value in artifacts.items() if key != "metadata"}, **plan,
         ):
             result["evidence_completeness"] = "BLOCKED"
             result["evidence_gaps"].append(self.errors["end"])

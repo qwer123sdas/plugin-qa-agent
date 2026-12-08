@@ -1,0 +1,41 @@
+{
+  "plugin": {
+    "name": "inventory-fixture",
+    "display_name": "Inventory Fixture",
+    "version": "0.0.1",
+    "release_id": "pluginrel_00000000000000000000000000000001"
+  },
+  "source": {
+    "package_path": "tests/fixtures/registration/package",
+    "acquisition_method": "Repository-owned test fixture"
+  },
+  "files": [
+    {
+      "path": ".codex-plugin/plugin.json",
+      "size_bytes": 86,
+      "sha256": "5620b51573f98d75c15e773ee62dd747b8cde80e4e8e82cf9390843c240e6244"
+    },
+    {
+      "path": "instructions/checker/SKILL.md",
+      "size_bytes": 127,
+      "sha256": "61b4c4788744444145d46595f18be0929571fcada882bbf5d5fd5e8976599fb9"
+    },
+    {
+      "path": "instructions/formatter/SKILL.md",
+      "size_bytes": 139,
+      "sha256": "3f9cce7b17db0e17adea412ab37221b589827e6e997121023191b950958e3288"
+    },
+    {
+      "path": "instructions/formatter/references/guide.md",
+      "size_bytes": 39,
+      "sha256": "34c8e2e3ab92b4e2e8bc8755f20c27cc6fef98cb1942e55f570ab7eabe4ef361"
+    }
+  ],
+  "verification": {
+    "hash_algorithm": "SHA-256",
+    "matches_registered_release": true,
+    "declared_reference_documents": [
+      "instructions/formatter/references/guide.md"
+    ]
+  }
+}

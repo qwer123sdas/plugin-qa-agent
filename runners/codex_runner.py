@@ -13,7 +13,6 @@ import re
 import shutil
 import signal
 import stat
-import stat
 import subprocess
 import sys
 import tempfile
@@ -21,8 +20,10 @@ import time
 import tomllib
 import uuid
 
-from . import qa_evidence, telemetry
+from . import attempt_evidence, qa_evidence, telemetry
+from .contracts import ContractError, PlanRef, verify_request
 from .integrity import PreparedInputs, RunIntegrity, file_manifest, read_regular, verdict as integrity_verdict
+from .recovery import LaunchBlocked, launch_gate
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,10 @@ class RunRequest:
     batch_id: str | None = None
     attempt: int = 1
     prepared_inputs: PreparedInputs | None = None
+    plan_ref: PlanRef | None = None
+    first_run_id: str | None = None
+    previous_run_id: str | None = None
+    skill_discovery: str = "NOT_OBSERVABLE"
 
 
 @dataclass(frozen=True)
@@ -323,6 +328,9 @@ class WindowsProcessJob:
         self.kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
         self.kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
         self.kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.kernel.QueryInformationJobObject.argtypes = (
+            wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD,
+        )
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -334,8 +342,50 @@ class WindowsProcessJob:
     def terminate(self) -> bool:
         return bool(self.kernel.TerminateJobObject(self.handle, 1))
 
+    def quiescent(self) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [
+                ("times", ctypes.c_longlong * 4),
+                ("page_faults", wintypes.DWORD), ("total_processes", wintypes.DWORD),
+                ("active_processes", wintypes.DWORD), ("terminated_processes", wintypes.DWORD),
+            ]
+
+        accounting = Accounting()
+        deadline = time.monotonic() + 2
+        while self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(accounting),
+                                                    ctypes.sizeof(accounting), None):
+            if accounting.active_processes == 0:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.025)
+        return False
+
     def close(self) -> None:
         self.kernel.CloseHandle(self.handle)
+
+
+def group_quiescent(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+class LaunchInterrupted(KeyboardInterrupt):
+    def __init__(self, exit_code, termination):
+        self.exit_code = exit_code
+        self.termination = termination
+
+
+class LaunchNotStarted(OSError):
+    pass
 
 
 def launch(command: list[str], cwd: Path, env: dict[str, str], prompt: str,
@@ -343,10 +393,13 @@ def launch(command: list[str], cwd: Path, env: dict[str, str], prompt: str,
     with tempfile.TemporaryFile(dir=cwd.parent) as stdin, stdout.open("xb") as out, stderr.open("xb") as err:
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
-        process = subprocess.Popen(
-            command, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=err,
-            start_new_session=os.name != "nt",
-        )
+        try:
+            process = subprocess.Popen(
+                command, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=err,
+                start_new_session=os.name != "nt",
+            )
+        except OSError as error:
+            raise LaunchNotStarted(str(error)) from error
         job = None
         try:
             if os.name == "nt":
@@ -355,7 +408,15 @@ def launch(command: list[str], cwd: Path, env: dict[str, str], prompt: str,
                 except OSError:
                     # Some host jobs disallow nesting. Keep taskkill as a fallback.
                     pass
-            return process.wait(timeout=timeout), None
+            code = process.wait(timeout=timeout)
+            if job is not None:
+                job.terminate()
+                confirmed = job.quiescent()
+            elif os.name == "nt":
+                confirmed = False
+            else:
+                confirmed = group_quiescent(process.pid)
+            return code, None if confirmed else "normal_exit_tree_unconfirmed"
         except subprocess.TimeoutExpired:
             cleanup = ("job_termination_requested" if job is not None and job.terminate()
                        else stop_process_tree(process))
@@ -363,15 +424,23 @@ def launch(command: list[str], cwd: Path, env: dict[str, str], prompt: str,
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cleanup = "tree_termination_unconfirmed"
+            if job is not None and cleanup == "job_termination_requested" and not job.quiescent():
+                cleanup = "tree_termination_unconfirmed"
+            if os.name != "nt" and cleanup == "tree_termination_requested" and not group_quiescent(process.pid):
+                cleanup = "tree_termination_unconfirmed"
             return process.returncode, cleanup
         except KeyboardInterrupt:
-            if job is None or not job.terminate():
-                stop_process_tree(process)
+            cleanup = ("job_termination_requested" if job is not None and job.terminate()
+                       else stop_process_tree(process))
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                pass
-            raise
+                cleanup = "tree_termination_unconfirmed"
+            if job is not None and cleanup == "job_termination_requested" and not job.quiescent():
+                cleanup = "tree_termination_unconfirmed"
+            if os.name != "nt" and cleanup == "tree_termination_requested" and not group_quiescent(process.pid):
+                cleanup = "tree_termination_unconfirmed"
+            raise LaunchInterrupted(process.returncode, cleanup) from None
         finally:
             if job is not None:
                 try:
@@ -419,25 +488,35 @@ def run(request: RunRequest) -> RunResult:
     version = command = workspace = exit_code = cleanup = error = runtime_cleanup_error = None
     observed_model = skill_loading = "NOT_OBSERVABLE"
     launch_attempted = staged_verified = False
+    termination_confirmed = None
+    process_started = "NOT_OBSERVABLE"
     auth_mode = "NOT_OBSERVABLE"
     status = "unclassified_error"
     process_status = None
+    plan_error = None
     events = []
     trace_errors = []
     output_errors = []
     response = None
     api_key = os.environ.get("CODEX_API_KEY")
+    telemetry_enabled = os.environ.get("PLUGIN_QA_CAPTURE_TELEMETRY") == "1"
     integrity = RunIntegrity(request, metadata_dir, run_id,
                              lambda path, value: publish_run_json(path, value, api_key))
     trace_dir = request.artifact_root / "traces" / run_id
     try:
         if not integrity.begin():
             raise ValueError("Initial integrity checkpoint could not be preserved")
+        artifacts["profile"] = publish_run_json(
+            metadata_dir / "run-profile.json", attempt_evidence.profile(request, run_id, telemetry_enabled), api_key,
+        )
+        verify_request(request)
         before = integrity_verdict(integrity.before.values())
         if before != "PASS":
             status = "integrity_failed" if before == "FAIL" else "integrity_blocked"
             raise ValueError("Initial integrity check did not pass")
         executable = resolve_executable(request.executable)
+    except ContractError as exc:
+        status, plan_error, error = "integrity_failed", exc.code, str(exc)
     except FileNotFoundError:
         status = "executable_missing"
     except OSError as exc:
@@ -511,22 +590,54 @@ def run(request: RunRequest) -> RunResult:
                         raise ValueError("No API key or dedicated Codex login is available")
                     stdout, stderr = session / "stdout.log", session / "stderr.log"
                     telemetry_rows = []
-                    capture = (telemetry.collect() if os.environ.get("PLUGIN_QA_CAPTURE_TELEMETRY") == "1"
+                    capture = (telemetry.collect() if telemetry_enabled
                                else nullcontext(([], telemetry_rows)))
                     try:
                         with capture as (flags, telemetry_rows):
                             command[-1:-1] = flags
                             persisted = integrity.before_launch(workspace)
+                            verify_request(request)
                             check = integrity_verdict([integrity.pre_launch, *integrity.pre_launch_project.values()])
                             if check != "PASS" or not persisted:
                                 status = "integrity_failed" if check == "FAIL" else "integrity_blocked"
                                 raise ValueError("Pre-launch integrity checkpoint did not pass or could not be preserved")
-                            launch_attempted = True
-                            exit_code, cleanup = launch(command, workspace, env, request.prompt,
-                                                        stdout, stderr, request.timeout_seconds)
-                            if cleanup:
-                                process_status = status = "timeout"
-                            integrity.checkpoint("process-exit", exit_code=exit_code, termination=cleanup)
+                            with launch_gate(metadata_dir.parent):
+                                start_index = attempt_evidence.index(
+                                    request, run_id, result={"execution_status": "pending", "exit_code": None,
+                                                             "termination_confirmed": None, "qa_verdict": "NOT_OBSERVABLE"},
+                                    checks={"skill_staging": integrity.pre_launch["status"]}, integrity={},
+                                )
+                                artifacts["evidence_start"] = publish_run_json(
+                                    metadata_dir / "evidence-start.json", start_index, api_key,
+                                )
+                                publish_run_json(metadata_dir / "launch-reservation.json", {"run_id": run_id}, api_key)
+                                launch_attempted = True
+                                try:
+                                    exit_code, cleanup = launch(command, workspace, env, request.prompt,
+                                                                stdout, stderr, request.timeout_seconds)
+                                    process_started = True
+                                except LaunchNotStarted:
+                                    process_started = False
+                                    raise
+                                except LaunchInterrupted as exc:
+                                    process_started = True
+                                    exit_code, cleanup = exc.exit_code, exc.termination
+                                    raise
+                                finally:
+                                    termination_confirmed = process_started is False or (
+                                        exit_code is not None and cleanup not in {
+                                            "tree_termination_unconfirmed", "parent_termination_only",
+                                            "normal_exit_tree_unconfirmed",
+                                        }
+                                        and not (os.name == "nt" and cleanup == "tree_termination_requested")
+                                    )
+                                    if not integrity.checkpoint(
+                                        "process-exit", exit_code=exit_code, termination=cleanup,
+                                        termination_confirmed=termination_confirmed, process_started=process_started,
+                                    ):
+                                        termination_confirmed = False
+                                if cleanup and cleanup != "normal_exit_tree_unconfirmed":
+                                    process_status = status = "timeout"
                     finally:
                         if telemetry_rows:
                             telemetry_bytes = (json.dumps(telemetry_rows, indent=2) + "\n").encode()
@@ -572,8 +683,12 @@ def run(request: RunRequest) -> RunResult:
                                 except OSError as exc:
                                     output_errors.append(f"JSONL events could not be preserved ({type(exc).__name__})")
                     stderr_data = Path(artifacts["stderr"]).read_bytes() if "stderr" in artifacts else b""
-                    process_status = status = ("timeout" if cleanup else
+                    process_status = status = ("timeout" if status == "timeout" else
                                                execution_status(exit_code, events, stderr_data))
+        except ContractError as exc:
+            status, plan_error, error = "integrity_failed", exc.code, str(exc)
+        except LaunchBlocked as exc:
+            status, error = "launch_blocked", str(exc)
         except subprocess.TimeoutExpired:
             status = "version_probe_timeout"
         except RuntimeCleanupError as exc:
@@ -591,6 +706,9 @@ def run(request: RunRequest) -> RunResult:
             launch_attempted=launch_attempted, execution_status=status, exit_code=exit_code, termination=cleanup,
             runtime_cleanup=runtime_cleanup, runtime_cleanup_error=runtime_cleanup_error, error=error,
             artifacts=artifacts, output_errors=output_errors,
+            termination_confirmed=termination_confirmed,
+            plan_check={"status": "FAIL", "code": plan_error} if plan_error else
+                       {"status": "PASS" if launch_attempted else "NOT_OBSERVABLE"},
         )
         if "end" in integrity.paths:
             artifacts["integrity"] = integrity.paths["end"]
@@ -602,17 +720,43 @@ def run(request: RunRequest) -> RunResult:
             )
         except Exception as exc:
             evaluation = {"verdict": "ERROR", "reason": f"QA evaluation failed ({type(exc).__name__})"}
-        runtime_qa = evaluation["verdict"]
-        if runtime_qa not in {"PASS", "FAIL", "BLOCKED"}:
-            runtime_qa = "FAIL" if process_status == "unclassified_error" and exit_code else "BLOCKED"
         evaluation["integrity"] = {
             name: integrity_result[name]
             for name in ("original_integrity", "execution_integrity", "evidence_completeness")
         }
         if "FAIL" in (integrity_result["original_integrity"], integrity_result["execution_integrity"]):
             evaluation.update(verdict="ERROR", reason="Run integrity check failed")
+        elif output_errors:
+            evaluation.update(verdict="ERROR", reason="Run evidence could not be preserved")
         elif evaluation["verdict"] == "PASS" and any(status != "PASS" for status in evaluation["integrity"].values()):
             evaluation.update(verdict="INCONCLUSIVE", reason="Required integrity evidence is incomplete")
+        if status == "launch_blocked":
+            evaluation.update(verdict="BLOCKED", reason=error)
+        checks = evaluation.get("checks", {})
+        checks["skill_discovery"] = request.skill_discovery
+        index = attempt_evidence.index(
+            request, run_id,
+            result={"execution_status": status, "exit_code": exit_code,
+                    "process_status": process_status or "NOT_OBSERVABLE", "termination": cleanup,
+                    "termination_confirmed": termination_confirmed, "process_started": process_started,
+                    "qa_verdict": evaluation["verdict"],
+                    "observed_cli_version": version or "NOT_OBSERVABLE", "observed_model": observed_model,
+                    "auth_mode": auth_mode},
+            checks={**checks, "skill_staging": integrity.pre_launch["status"]},
+            integrity=evaluation["integrity"], trace_errors=trace_errors,
+            partial_streams=status == "interrupted" or process_status == "timeout" or termination_confirmed is False,
+            saved_artifacts=artifacts,
+        )
+        if evaluation["verdict"] == "PASS" and index["collection_status"] != "PASS":
+            evaluation.update(verdict="INCONCLUSIVE", reason="Required indexed evidence is incomplete")
+            index["result"]["qa_verdict"] = evaluation["verdict"]
+        try:
+            artifacts["evidence_index"] = publish_run_json(metadata_dir / "evidence-index.json", index, api_key)
+        except OSError:
+            evaluation.update(verdict="ERROR", reason="Evidence index could not be published")
+        runtime_qa = evaluation["verdict"]
+        if runtime_qa not in {"PASS", "FAIL", "BLOCKED"}:
+            runtime_qa = "FAIL" if process_status == "unclassified_error" and exit_code else "BLOCKED"
         metadata = {
             "run_id": run_id, "target_id": request.target_id, "test_id": request.test_id,
             "batch_id": request.batch_id, "attempt": request.attempt,
@@ -629,6 +773,9 @@ def run(request: RunRequest) -> RunResult:
             "finished_at": datetime.now(timezone.utc).isoformat(),
             "duration_seconds": time.monotonic() - start_clock, "exit_code": exit_code,
             "execution_status": status, "process_status": process_status, "termination": cleanup, "error": error,
+            "termination_confirmed": termination_confirmed, "evidence_collection": index["collection_status"],
+            "process_started": process_started,
+            "first_run_id": index["first_run_id"], "previous_run_id": request.previous_run_id,
             "runtime_cleanup": runtime_cleanup,
             "runtime_cleanup_error": runtime_cleanup_error,
             "artifact_paths": artifacts, "platform": sys.platform,
@@ -642,12 +789,14 @@ def run(request: RunRequest) -> RunResult:
             } for _, event in reversed(events) if event["type"] == "turn.completed"
                  and isinstance(event.get("usage"), dict)), "NOT_OBSERVABLE"),
         }
+        if request.plan_ref:
+            metadata["schema_version"] = request.plan_ref.schema_version
+            metadata["plan_ref"] = request.plan_ref.record()
+            metadata["plan_check"] = integrity_result["plan_check"]
         try:
             publish_run_json(metadata_path, metadata, api_key)
         except OSError:
-            if "end" not in integrity.paths:
-                raise
-            return_metadata = Path(integrity.paths["end"])
+            return_metadata = Path(integrity.paths.get("end", artifacts.get("evidence_index", metadata_dir / "integrity-start.json")))
         else:
             return_metadata = metadata_path
     if return_metadata != metadata_path:
