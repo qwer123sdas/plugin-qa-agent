@@ -71,7 +71,7 @@ def axes(checks, integrity):
     for axis in Axis:
         source = integrity if axis in (Axis.ORIGINAL, Axis.EXECUTION, Axis.EVIDENCE) else checks
         observed = source.get(axis, UNKNOWN)
-        if axis in (Axis.REQUIRED_TOOLS, Axis.OPTIONAL_TOOLS) and isinstance(observed, dict):
+        if axis in (Axis.REQUIRED_TOOLS, Axis.OPTIONAL_TOOLS, Axis.FORBIDDEN_TOOLS) and isinstance(observed, dict):
             values[axis] = {tool: status if isinstance(status, str) and status in AXIS_STATUSES else UNKNOWN
                             for tool, status in observed.items()}
         else:
@@ -127,7 +127,7 @@ def read_batch_record(record):
         projected.append({
             "test_id": test_id, "verdict": case.get("verdict", UNKNOWN),
             "attempts": [{**observed(attempt, ("run_id", "execution_status", "verdict", "launch_attempted")),
-                          "axes": axes({}, attempt)} for attempt in attempts],
+                          "axes": axes(mapping(attempt.get("checks", {})), attempt)} for attempt in attempts],
         })
     return {
         "schema_version": SCHEMA_VERSION,

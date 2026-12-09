@@ -26,3 +26,5 @@ credentials.json
 !/reports/step5-runtime-qa.md
 !/reports/step6-3-draft-generation.md
 !/reports/step6-4-execution-evidence.md
+!/reports/step6-5-deterministic-validation.md
+!/reports/step6-6-semantic-evaluation.md

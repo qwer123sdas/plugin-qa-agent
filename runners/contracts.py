@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 
+from .budget import Limits
 from .integrity import UNKNOWN, checked_path, json_sha256, read_regular, sha256
 
 
@@ -35,6 +36,10 @@ class Axis(StrEnum):
     EXPECTED = "expected_behavior"
     SEMANTIC = "semantic_expectations"
     ENVIRONMENT = "environment"
+    TRACE_SCHEMA = "trace_schema"
+    RESPONSE_STRUCTURE = "response_structure"
+    RESPONSE_SCHEMA = "response_schema"
+    FORBIDDEN_TOOLS = "forbidden_tools"
     ORIGINAL = "original_integrity"
     EXECUTION = "execution_integrity"
     EVIDENCE = "evidence_completeness"
@@ -176,12 +181,18 @@ def runtime_digest(request):
               "plugin_name", "plugin_version", "executable", "verified_version", "sandbox_mode", "timeout_seconds",
               "required_tools", "optional_tools", "required_platform", "network_required", "required_env",
               "max_attempts", "retry_on", "skip_reason")
-    return json_sha256({key: getattr(request, key) for key in fields})
+    values = {key: getattr(request, key) for key in fields}
+    if request.limits != Limits():
+        values["budget"] = asdict(request.limits)
+    return json_sha256(values)
 
 
 def expected_digest(request, expected):
     checks = {key: tuple(expected.get(key, ())) for key in ("response_contains", "response_excludes")}
-    if any(getattr(request, key) != value for key, value in checks.items()):
+    checks.update(response_sections=tuple(expected.get("response_sections", ())),
+                  forbidden_tools=tuple(expected.get("forbidden_tools", ())))
+    if (any(getattr(request, key) != value for key, value in checks.items())
+            or json_sha256(request.response_schema) != json_sha256(expected.get("response_schema"))):
         raise ContractError("EXPECTATIONS_CHANGED", request.test_id)
     return json_sha256(expected)
 

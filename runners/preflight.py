@@ -11,6 +11,7 @@ from threading import Thread
 import time
 
 from . import codex_runner as runner
+from .budget import Exhausted, remaining
 from .qa_evidence import PROVIDER_INIT_ERROR, UNKNOWN
 
 
@@ -30,7 +31,8 @@ def read_lines(stream, lines):
         lines.put(None)
 
 
-def rpc(process, lines, method, params=None, request_id=None):
+def rpc(process, lines, deadline, method, params=None, request_id=None):
+    rpc_deadline = time.monotonic() + remaining(deadline, 5, "preflight")
     message = {"method": method}
     if params is not None:
         message["params"] = params
@@ -40,9 +42,8 @@ def rpc(process, lines, method, params=None, request_id=None):
     process.stdin.flush()
     if request_id is None:
         return None
-    deadline = time.monotonic() + 5
-    while (remaining := deadline - time.monotonic()) > 0:
-        line = lines.get(timeout=remaining)
+    while (wait := rpc_deadline - time.monotonic()) > 0:
+        line = lines.get(timeout=wait)
         if line is None:
             raise RuntimeError(f"Codex app-server exited during {method}")
         reply = json.loads(line)
@@ -53,7 +54,8 @@ def rpc(process, lines, method, params=None, request_id=None):
     raise RuntimeError(f"No matching response for {method}")
 
 
-def sandbox_probes(request, cli, workspace, env, log_path, checks):
+def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
+    remaining(deadline, 5, "preflight")
     command = runner.build_command(cli, workspace, workspace / "unused.md", request.sandbox_mode)
     settings = command[command.index("--strict-config"):command.index("--color")]
     with log_path.open("wb") as stderr, subprocess.Popen(
@@ -64,15 +66,15 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
         lines = Queue()
         Thread(target=read_lines, args=(process.stdout, lines), daemon=True).start()
         try:
-            initialized = rpc(process, lines, "initialize", {
+            initialized = rpc(process, lines, deadline, "initialize", {
                 "clientInfo": {"name": "plugin-qa-preflight", "version": "1"},
             }, 1)
             if "result" not in initialized:
                 raise RuntimeError("Codex app-server rejected initialize")
-            rpc(process, lines, "initialized")
+            rpc(process, lines, deadline, "initialized")
             checks["sandbox_engine"] = result("PASS", "Codex app-server initialized with the QA settings")
             try:
-                reply = rpc(process, lines, "skills/list", {"cwds": [str(workspace)], "forceReload": True}, 5)
+                reply = rpc(process, lines, deadline, "skills/list", {"cwds": [str(workspace)], "forceReload": True}, 5)
                 locations = reply["result"]["data"]
                 skills = [skill for location in locations for skill in location["skills"]]
                 errors = sum(len(location["errors"]) for location in locations)
@@ -85,6 +87,7 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
                     "listed_count": len(skills), "error_count": errors, "staged_skill_found": found,
                 }
             except (Empty, OSError, ValueError, TypeError, RuntimeError, KeyError):
+                remaining(deadline, 5, "preflight")
                 checks["skill_discovery"] = result(UNKNOWN, "App-server Skill discovery evidence unavailable")
             if os.name != "nt":
                 return
@@ -99,11 +102,13 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
             }
             for request_id, (name, argv) in enumerate(probes.items(), start=2):
                 try:
-                    reply = rpc(process, lines, "command/exec", {
-                        "command": argv, "cwd": str(workspace), "timeoutMs": 3000,
+                    reply = rpc(process, lines, deadline, "command/exec", {
+                        "command": argv, "cwd": str(workspace),
+                        "timeoutMs": max(1, int(1000 * remaining(deadline, 3, "preflight"))),
                         "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
                     }, request_id)
                 except (Empty, OSError, ValueError, RuntimeError) as error:
+                    remaining(deadline, 5, "preflight")
                     checks[name] = result("BLOCKED", str(error) or type(error).__name__)
                     continue
                 data = reply.get("result")
@@ -129,7 +134,7 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
         finally:
             process.stdin.close()
             try:
-                process.wait(timeout=3)
+                process.wait(timeout=max(0, min(3, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
@@ -138,6 +143,7 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks):
 
 
 def inspect(request, batch_dir, needed_env):
+    deadline = time.monotonic() + remaining(request.work_deadline, request.limits.preflight_seconds, "preflight")
     checks = {name: result(UNKNOWN, "No probe result") for name in (*COMMON_CHECKS, "cmd", "powershell")}
     checks["sandbox_network"] = result(
         "BLOCKED", "Sandboxed network is disabled by the QA policy",
@@ -174,7 +180,8 @@ def inspect(request, batch_dir, needed_env):
             stage = "cli"
             cli = runner.resolve_executable(request.executable)
             version = subprocess.run([*cli, "--version"], cwd=workspace, env=env, stdin=subprocess.DEVNULL,
-                                     capture_output=True, timeout=10)
+                                     capture_output=True,
+                                     timeout=remaining(deadline, request.limits.version_seconds, "preflight"))
             if version.stderr:
                 runner.save_artifact(batch_dir / "preflight-version.stderr.log", version.stderr, key)
             if version.returncode or version.stdout.strip() != f"codex-cli {request.verified_version}".encode():
@@ -196,11 +203,17 @@ def inspect(request, batch_dir, needed_env):
             checks["credential_sources"] = {"api_key_present": bool(key), "dedicated_login_present": has_login}
             log = session / "app-server.stderr"
             try:
-                sandbox_probes(request, cli, workspace, env, log, checks)
+                sandbox_probes(request, cli, workspace, env, log, checks, deadline)
             finally:
                 if log.is_file():
                     runner.save_artifact(batch_dir / "preflight-app-server.stderr.log", log.read_bytes(), key)
             stage = "workspace"
     except (OSError, ValueError, RuntimeError, Empty, subprocess.TimeoutExpired) as error:
         checks[stage] = result("BLOCKED", str(error) or type(error).__name__)
+        if isinstance(error, subprocess.TimeoutExpired):
+            for stream in ("stdout", "stderr"):
+                if (data := getattr(error, stream)) is not None:
+                    runner.save_artifact(batch_dir / f"preflight-version.{stream}.log", data, key)
+    if time.monotonic() >= deadline:
+        checks["budget"] = result("BLOCKED", "BUDGET_EXHAUSTED: preflight")
     return checks

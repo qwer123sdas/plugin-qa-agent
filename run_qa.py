@@ -13,6 +13,7 @@ import uuid
 import yaml
 
 from runners.batch import run_batch
+from runners.budget import Limits
 from runners.codex_runner import RunRequest, file_manifest, publish_run_json, redact
 from runners.contracts import (
     IDENTIFIER, SCHEMA_VERSION, ContractError, PlanRef, make_plan, plan_bytes, plan_id, require_fields, strict_json,
@@ -20,7 +21,10 @@ from runners.contracts import (
 )
 from runners.drafting import coverage_gaps, generate_draft
 from runners.integrity import PreparedInputs, checked_path, json_sha256, read_regular, regular, sha256
+from runners.judge_adapter import JudgeOutput, openai_judge
 from runners.registration import SKILL_NAME, register_package
+from runners.qa_evidence import validate_response_schema
+from runners.semantic import run_evaluation
 
 
 ROOT = Path(__file__).resolve().parent
@@ -131,14 +135,20 @@ def validate_case(case: object) -> None:
     maximum = retry.get("max_attempts", 1)
     if type(maximum) is not int or not 1 <= maximum <= 3:
         raise ValueError("retry.max_attempts must be an integer from 1 through 3")
-    if retry.get("on", []) not in ([], ["timeout"]) or (maximum > 1 and retry.get("on") != ["timeout"]):
-        raise ValueError("Retry attempts beyond the first require retry.on=['timeout']")
+    on = names(retry, "on", r"timeout|transient_network_error")
+    if maximum > 1 and not on:
+        raise ValueError("Retry attempts beyond the first require a retryable status in retry.on")
     if "skip_reason" in case and (not isinstance(case["skip_reason"], str) or not case["skip_reason"].strip()):
         raise ValueError("skip_reason must contain a reason")
-    for key in ("response_contains", "response_excludes"):
+    for key in ("response_contains", "response_excludes", "response_sections"):
         values = expected.get(key, [])
         if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values):
             raise ValueError(f"{key} must contain nonempty strings")
+    if "response_schema" in expected:
+        validate_response_schema(expected["response_schema"])
+    forbidden = names(expected, "forbidden_tools", r"[a-z0-9][a-z0-9_-]*")
+    if set(forbidden) & (set(required) | set(optional)):
+        raise ValueError("forbidden_tools must be disjoint from required_tools and optional_tools")
 
 
 def names(mapping, key, pattern):
@@ -210,6 +220,7 @@ def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None)
         if not isinstance(config.get(setting), str) or not config[setting].strip():
             raise ValueError(f"Invalid runtime setting: {setting}")
     timeout = config.get("timeout_seconds")
+    limits = Limits.load(config.get("budget", {}))
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("timeout_seconds must be a positive integer")
     skill_name = target["skill_name"]
@@ -262,6 +273,10 @@ def prepare_cases(target_id: str, root: Path = ROOT, dataset: str | None = None)
         optional_tools=tuple(case.get("optional_tools", ())),
         response_contains=tuple(case["expected"].get("response_contains", ())),
         response_excludes=tuple(case["expected"].get("response_excludes", ())),
+        response_sections=tuple(case["expected"].get("response_sections", ())),
+        response_schema=case["expected"].get("response_schema"),
+        forbidden_tools=tuple(case["expected"].get("forbidden_tools", ())),
+        limits=limits,
         required_platform=case.get("environment", {}).get("platform"),
         network_required=case.get("environment", {}).get("network", False),
         required_env=tuple(case.get("environment", {}).get("required_env", ())),
@@ -323,9 +338,13 @@ def prepare_plan(target_id, path, approved_id, root=ROOT):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Register a package, generate a QA draft or run a smoke dataset.")
+    parser = argparse.ArgumentParser(description="Register, draft, execute or evaluate Plugin QA.")
     parser.add_argument("--target", required=True, help="Target configuration ID")
-    parser.add_argument("--mode", required=True, choices=("smoke", "register", "draft"))
+    parser.add_argument("--mode", required=True, choices=("smoke", "register", "draft", "evaluate"))
+    parser.add_argument("--batch-id", help="Preserved approved-plan batch to evaluate")
+    parser.add_argument("--judge-model", help="Approved OpenAI evaluator model ID")
+    parser.add_argument("--judge-fixture", type=Path, help="Local evaluation fixture with responses keyed by run ID")
+    parser.add_argument("--previous-evaluation", help="Link a new evaluation to a previous evaluation ID")
     parser.add_argument("--release-id", help="Expected release identifier for local registration")
     parser.add_argument("--dataset", help="Override the smoke JSONL with a project path under datasets/")
     parser.add_argument("--skill", help="Inventoried Skill to use in draft mode")
@@ -333,12 +352,20 @@ def main() -> int:
     parser.add_argument("--regression-dataset", help="Project-relative JSONL with existing cases for draft mode")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--freeze-plan", type=Path, metavar="OUTPUT", help="Freeze an approved plan without running")
-    operation.add_argument("--plan", type=Path, help="Run a previously frozen plan")
+    operation.add_argument("--plan", type=Path, help="Previously frozen plan for execution or evaluation")
     parser.add_argument("--plan-spec", type=Path, help="Approved requirement and assertion bindings for --freeze-plan")
     parser.add_argument("--plan-id", help="Approved plan ID required with --plan")
     args = parser.parse_args()
     draft_options = (args.skill, args.fixture_response, args.regression_dataset)
     plan_options = (args.dataset, args.freeze_plan, args.plan, args.plan_spec, args.plan_id)
+    judge_options = (args.batch_id, args.judge_model, args.judge_fixture, args.previous_evaluation)
+    if args.mode == "evaluate":
+        if (not args.plan or not args.plan_id or not args.batch_id
+                or bool(args.judge_model) == bool(args.judge_fixture)
+                or args.release_id or args.dataset or args.plan_spec):
+            parser.error("--mode evaluate requires --plan, --plan-id, --batch-id and one judge adapter")
+    elif any(value is not None for value in judge_options):
+        parser.error("Evaluation options require --mode evaluate")
     if args.mode == "draft":
         if not args.skill or not args.fixture_response or any(plan_options) or args.release_id is not None:
             parser.error("--mode draft requires --skill and --fixture-response and accepts no plan or runtime options")
@@ -354,6 +381,22 @@ def main() -> int:
     if args.plan and args.dataset:
         parser.error("--plan selects its own dataset")
     try:
+        if args.mode == "evaluate":
+            if args.judge_fixture:
+                def adapter(_instructions, data):
+                    fixture = strict_json(read_regular(args.judge_fixture))
+                    return JudgeOutput(fixture[data["run_id"]], "local-fixture")
+            else:
+                def adapter(instructions, data):
+                    return openai_judge(args.judge_model, instructions, data)
+            path, code = run_evaluation(
+                ROOT, metadata_directory(ROOT, "evaluation"), args.target, args.plan, args.plan_id, args.batch_id,
+                args.judge_model or "local-fixture", "fixture" if args.judge_fixture else "openai", adapter,
+                args.previous_evaluation,
+            )
+            print(path)
+            print(path.with_name("report.md"))
+            return code
         if args.mode == "register":
             print(register_target(args.target, args.release_id))
             return 0

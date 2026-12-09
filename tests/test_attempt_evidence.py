@@ -1,41 +1,20 @@
 """Run STEP 6.4 through subprocess, filesystem and loopback fixtures only."""
 
 from dataclasses import replace
-from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from runtime_fixture import app_server, send_fixture_telemetry
 
 
 VERSION = "0.0.0-step64-fixture"
 RESPONSE = "Controlled local fixture response"
-
-
-def app_server():
-    for line in sys.stdin:
-        call = json.loads(line)
-        if "id" not in call:
-            continue
-        result = {}
-        if call["method"] == "skills/list":
-            paths = Path(call["params"]["cwds"][0]).glob(".agents/skills/*/SKILL.md")
-            result["data"] = [{"skills": [{"name": p.parent.name, "path": str(p), "enabled": True} for p in paths],
-                               "errors": []}]
-        elif call["method"] == "command/exec":
-            # Exercise the actual fixed local probe commands with the app-server fixture protocol.
-            completed = subprocess.run(call["params"]["command"], cwd=call["params"]["cwd"],
-                                       capture_output=True, text=True, timeout=5)
-            result = {"exitCode": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr}
-        print(json.dumps({"id": call["id"], "result": result}), flush=True)
-    return 0
 
 
 def cli_fixture(mode, args):
@@ -60,15 +39,7 @@ def cli_fixture(mode, args):
         payload = {"resourceMetrics": [{"scopeMetrics": [{"metrics": [
             {"name": "codex.skill.injected", "sum": {"dataPoints": [point]}},
         ]}]}]}
-        endpoint = urlsplit(next(re.search(r'endpoint="([^"]+)"', arg)[1]
-                                 for arg in args if "otel.metrics_exporter=" in arg))
-        connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=3)
-        try:
-            connection.request("POST", endpoint.path, body=json.dumps(payload).encode())
-            with connection.getresponse() as reply:
-                assert reply.status == 200
-        finally:
-            connection.close()
+        send_fixture_telemetry(args, payload)
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": RESPONSE}}))
     print(json.dumps({"type": "turn.completed"}))
     Path(args[args.index("--output-last-message") + 1]).write_text(RESPONSE, encoding="utf-8")

@@ -1,17 +1,19 @@
 """Run each case in its own workspace and link its evidence in a batch report."""
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sys
+import time
 import uuid
 
 from . import attempt_evidence, codex_runner as runner, preflight
+from .budget import Exhausted, remaining
 from .contracts import ContractError, verify_request
-from .qa_evidence import UNKNOWN, evaluate
+from .qa_evidence import HOST_CATEGORIES, UNKNOWN, evaluate
 from .recovery import LaunchBlocked, launch_gate
 
 
@@ -29,7 +31,7 @@ def write_json(path, value):
     return runner.publish_run_json(path, value, os.environ.get("CODEX_API_KEY"))
 
 
-def unrun(request, status, reason):
+def unrun(request, status, reason, *, category=None, budget_stage=None):
     run_id = uuid.uuid4().hex
     directory = request.artifact_root / "metadata" / run_id
     directory.mkdir(parents=True, exist_ok=False)
@@ -41,7 +43,9 @@ def unrun(request, status, reason):
         evaluation["checks"][check] = UNKNOWN
     if status == "BLOCKED":
         evaluation["checks"]["environment"] = "BLOCKED"
-    execution_status = "runner_error" if status == "ERROR" else "not_run"
+    if category:
+        evaluation["error_categories"].append(category)
+    execution_status = ("budget_exhausted" if budget_stage else "runner_error" if status == "ERROR" else "not_run")
     profile = runner.publish_run_json(
         directory / "run-profile.json",
         attempt_evidence.profile(request, run_id, os.environ.get("PLUGIN_QA_CAPTURE_TELEMETRY") == "1"),
@@ -50,7 +54,8 @@ def unrun(request, status, reason):
     integrity = dict.fromkeys(INTEGRITY_FIELDS, "BLOCKED")
     index = attempt_evidence.index(request, run_id, checks=evaluation["checks"], integrity=integrity,
                                    result={"execution_status": execution_status, "exit_code": None,
-                                           "termination_confirmed": None, "qa_verdict": status})
+                                           "termination_confirmed": None, "qa_verdict": status,
+                                           "plugin_function": UNKNOWN, "error_categories": evaluation["error_categories"]})
     index_path = runner.publish_run_json(directory / "evidence-index.json", index, os.environ.get("CODEX_API_KEY"))
     write_json(path, {
         "run_id": run_id, "target_id": request.target_id, "test_id": request.test_id,
@@ -58,6 +63,7 @@ def unrun(request, status, reason):
         "execution_status": execution_status, "exit_code": None,
         "launch_attempted": UNKNOWN if status == "ERROR" else False,
         "qa_evaluation": evaluation, "reason": reason, "token_usage": UNKNOWN,
+        "budget": {"exhausted_stage": budget_stage}, "cost": UNKNOWN,
         "runtime_qa": "BLOCKED",
         "integrity": {**integrity,
                       "evidence_gaps": ["Runtime did not run; see reason"]},
@@ -86,6 +92,18 @@ def blockers(request, checks, common):
             and sys.platform == "win32" and checks[name]["status"] != "PASS"]
 
 
+def blocker_category(blocked, checks):
+    if len(blocked) == 1 and blocked[0].startswith("runtime:"):
+        return HOST_CATEGORIES.get(blocked[0].removeprefix("runtime:"), "RUNTIME_ENV")
+    if blocked == ["authentication"] and checks["authentication"]["status"] == "BLOCKED":
+        return "AUTH"
+    if "skill_discovery" in blocked:
+        return "SKILL_DISCOVERY"
+    if "powershell" in blocked:
+        return "POWERSHELL_INIT"
+    return "RUNTIME_ENV"
+
+
 def evidence(result):
     try:
         metadata = json.loads(result.metadata_path.read_bytes())
@@ -111,6 +129,11 @@ def evidence(result):
         "token_usage": metadata.get("token_usage", UNKNOWN),
         "launch_attempted": metadata.get("launch_attempted", False),
         "warnings": metadata.get("qa_evaluation", {}).get("warnings", []),
+        "checks": metadata.get("qa_evaluation", {}).get("checks", {}),
+        "error_categories": metadata.get("qa_evaluation", {}).get("error_categories", ["EVIDENCE_STORAGE"]
+                                                                                if terminal_only else []),
+        "plugin_function": metadata.get("qa_evaluation", {}).get("plugin_function", UNKNOWN),
+        "budget": metadata.get("budget", {}),
         "reason": ("Run metadata could not be published; the terminal integrity record was preserved"
                    if result.metadata_path.name == "integrity-end.json" else
                    "Run metadata unavailable" if terminal_only else
@@ -132,7 +155,7 @@ def markdown_report(report):
             lines.append(f"| {name} | {check['status']} |")
     lines += [
         "", "## Cases", "",
-        "| Case | QA verdict | CLI status | Original | Execution integrity | Evidence completeness | Run ID | Evidence |",
+        "| Case | QA verdict | CLI status | Categories | Plugin function | Recovered | Run ID | Evidence |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for case in report["cases"]:
@@ -143,33 +166,44 @@ def markdown_report(report):
                 for kind, value in attempt["artifact_paths"].items() if kind != "metadata"
             )
             lines.append(
-                f"| {case['test_id']} | {attempt['runtime_qa']} | {attempt['execution_status']} | "
-                f"{attempt['original_integrity']} | {attempt['execution_integrity']} | "
-                f"{attempt['evidence_completeness']} | "
+                f"| {case['test_id']} | {attempt['verdict']} | {attempt['execution_status']} | "
+                f"{', '.join(attempt['error_categories'])} | {attempt['plugin_function']} | {case['recovered']} | "
                 f"{attempt['run_id']} | [metadata](../{path.parent.name}/{path.name})"
                 f"{', ' + details if details else ''} |"
             )
     lines += ["", "## Totals", "", *(f"- {key} **{count}**" for key, count in report["counts"].items()),
               "", f"Token usage {json.dumps(report['token_usage'])}", "",
-              "Cost NOT_OBSERVABLE", "", "See [batch.json](batch.json) for probe diagnostics and case details."]
+              f"Plugin function failures **{report['plugin_function_failures']}**", "",
+              f"Budget {json.dumps(report['budget'])}", "", "Cost NOT_OBSERVABLE", "",
+              "See [batch.json](batch.json) for probe diagnostics and case details."]
     return "\n".join(lines) + "\n"
 
 
 def run_batch(requests):
     started = datetime.now(timezone.utc)
+    start_clock = time.monotonic()
     batch_id = "batch-" + uuid.uuid4().hex
     base = requests[0]
     for request in requests:
         if request.plan_ref != base.plan_ref:
             raise ContractError("PLAN_CHANGED", "Batch requests must share one approved plan")
+        if request.limits != base.limits:
+            raise ValueError("Batch requests must share one budget")
         verify_request(request)
+    limits = base.limits
+    work_deadline = start_clock + limits.batch_seconds - limits.cleanup_seconds
     batch_dir = base.artifact_root / "metadata" / batch_id
     batch_dir.mkdir(parents=True, exist_ok=False)
     needed_env = {name for request in requests for name in request.required_env}
     recovery_blockers = []
+    budget_blocks = []
     try:
+        remaining(work_deadline, limits.preflight_seconds, "batch_time")
         with launch_gate(batch_dir.parent):
-            checks = preflight.inspect(base, batch_dir, needed_env)
+            checks = preflight.inspect(replace(base, work_deadline=work_deadline), batch_dir, needed_env)
+    except Exhausted as error:
+        checks = {name: preflight.result(UNKNOWN, "Preflight did not run") for name in preflight.COMMON_CHECKS}
+        checks["budget"] = preflight.result("BLOCKED", str(error))
     except LaunchBlocked as error:
         checks = {name: preflight.result(UNKNOWN, "Preflight did not run") for name in preflight.COMMON_CHECKS}
         checks["process_quiescence"] = preflight.result("BLOCKED", str(error))
@@ -178,28 +212,46 @@ def run_batch(requests):
     common = recovery_blockers or [name for name in preflight.COMMON_CHECKS if checks[name]["status"] != "PASS"]
     cases = []
     interrupted = False
-    for request in requests:
+    launches = 0
+    for case_number, request in enumerate(requests, start=1):
         attempts = []
         request = replace(request, batch_id=batch_id,
-                          skill_discovery=checks.get("skill_discovery", {}).get("status", UNKNOWN))
+                          skill_discovery=checks.get("skill_discovery", {}).get("status", UNKNOWN),
+                          work_deadline=work_deadline)
         blocked = blockers(request, checks, common)
         if request.skip_reason:
             attempts.append(evidence(unrun(request, "SKIPPED", request.skip_reason)))
-        elif blocked:
-            attempts.append(evidence(unrun(request, "BLOCKED", blocked)))
+        elif blocked and "budget" not in checks:
+            attempts.append(evidence(unrun(request, "BLOCKED", blocked, category=blocker_category(blocked, checks))))
         else:
             for attempt in range(1, request.max_attempts + 1):
                 current = replace(request, attempt=attempt,
                                   first_run_id=attempts[0]["run_id"] if attempts else None,
                                   previous_run_id=attempts[-1]["run_id"] if attempts else None)
                 try:
+                    if "budget" in checks:
+                        raise Exhausted("batch_time" if time.monotonic() >= work_deadline else "preflight")
+                    if case_number > limits.max_cases:
+                        raise Exhausted("case_count")
+                    if launches >= limits.max_launches:
+                        raise Exhausted("launch_count")
+                    remaining(work_deadline, limits.model_seconds, "batch_time")
                     outcome = runner.run(current)
+                    record = evidence(outcome)
+                except Exhausted as error:
+                    outcome = unrun(current, "BLOCKED", str(error), category="BUDGET_EXHAUSTED",
+                                    budget_stage=error.stage)
                     record = evidence(outcome)
                 except (OSError, ValueError) as error:
                     outcome = unrun(current, "ERROR", f"Runner evidence error: {error}")
                     record = evidence(outcome)
                 record.update(first_run_id=current.first_run_id or outcome.run_id, previous_run_id=current.previous_run_id)
                 attempts.append(record)
+                if record["launch_attempted"] is not False:
+                    launches += 1
+                if outcome.status == "budget_exhausted":
+                    budget_blocks.append({"test_id": request.test_id, "run_id": outcome.run_id,
+                                          "stage": record["budget"].get("exhausted_stage")})
                 if outcome.status in COMMON_RUNTIME_BLOCKERS:
                     common = [f"runtime:{outcome.status}"]
                 if record["termination_confirmed"] is False:
@@ -208,9 +260,13 @@ def run_batch(requests):
                     interrupted = True
                     common = ["batch_interrupted"]
                 if (common or outcome.status not in request.retry_on or record["verdict"] != "BLOCKED"
+                        or (record["launch_attempted"] is True and record["termination_confirmed"] is not True)
                         or any(record[name] == "FAIL" for name in INTEGRITY_FIELDS)):
                     break
-        cases.append({"test_id": request.test_id, "verdict": attempts[-1]["verdict"], "attempts": attempts})
+        first_failure = next((record for record in attempts if record["verdict"] not in {"PASS", "SKIPPED"}), None)
+        cases.append({"test_id": request.test_id, "verdict": attempts[-1]["verdict"], "attempts": attempts,
+                      "first_failure_run_id": first_failure["run_id"] if first_failure else None,
+                      "recovered": first_failure is not None and attempts[-1]["verdict"] == "PASS"})
     verdicts = Counter(case["verdict"] for case in cases)
     counts = {status: verdicts[status] for status in STATUSES}
     usage = Counter()
@@ -239,6 +295,9 @@ def run_batch(requests):
         "batch_id": batch_id, "target_id": base.target_id, "started_at": started.isoformat(),
         "finished_at": datetime.now(timezone.utc).isoformat(), "exit_code": exit_code,
         "preflight": checks, "counts": counts, "cases": cases,
+        "plugin_function_failures": sum(case["attempts"][-1]["plugin_function"] == "FAIL" for case in cases),
+        "budget": {"limits": asdict(limits), "elapsed_seconds": time.monotonic() - start_clock,
+                   "launch_slots_used": launches, "blocked": budget_blocks},
         "token_usage": {"observed": dict(usage) if attempts_with_usage else UNKNOWN,
                         "attempts_with_usage": attempts_with_usage, "launched_attempts": launched_attempts,
                         "attempts_with_unknown_launch": unobserved_launches},

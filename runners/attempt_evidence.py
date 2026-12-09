@@ -22,6 +22,7 @@ def profile(request, run_id, telemetry_enabled):
         "injection_evidence_required": True, "telemetry_requested": telemetry_enabled,
         "requested_model": UNKNOWN, "timeout_seconds": request.timeout_seconds,
         "required_tools": request.required_tools, "optional_tools": request.optional_tools,
+        "forbidden_tools": request.forbidden_tools, "budget": asdict(request.limits),
         "required_platform": request.required_platform, "network_required": request.network_required,
         "required_env": request.required_env, "max_attempts": request.max_attempts, "retry_on": request.retry_on,
     }

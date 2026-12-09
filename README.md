@@ -77,7 +77,7 @@ Omit `--dataset` to use the target's existing smoke dataset. The runner validate
 | `environment` | Supports `platform` (`win32`, `linux`, `darwin`), `network`, and `required_env`. The runner checks variable presence without exporting arbitrary variables. Sandboxed network requirements are blocked by the read-only policy. |
 | `expected.response_contains`, `expected.response_excludes` | Lists of case-sensitive literal assertions evaluated against the verified final response. The existing prose expectations remain available for manual review. A legacy case without executable assertions is inconclusive when other checks pass. |
 | `timeout_seconds` | Positive per-attempt override. The configuration supplies the default. |
-| `retry` | Defaults to one attempt. To retry a classified timeout, declare `on: ["timeout"]` and `max_attempts: 2` or `3`. Each attempt receives a new ID. |
+| `retry` | Defaults to one attempt. Set `max_attempts` to 2 or 3 and list `timeout`, `transient_network_error`, or both in `on` to retry those classifications after confirmed exit. Each attempt receives a new ID. |
 | `skip_reason` | Explicit reason for excluding the case. |
 
 Preflight verifies the CLI version, credential configuration, audited Skill files, temporary workspace, and artifact storage. On Windows it checks a CMD file read and both PowerShell startup and file read using the Codex app server and the same read-only policy. A common prerequisite blocks the batch before target execution. A failed shell probe blocks only cases that require that shell. Credential validity still depends on the runtime response.
@@ -133,3 +133,33 @@ Smoke and approved-plan batches write `run-profile.json` and `evidence-index.jso
 Before inference, the runner writes `evidence-start.json` and a launch reservation. The artifact root permits another launch only after the previous reservation has a durable, confirmed process-exit checkpoint. A hard stop can leave a pending record and block subsequent batches using that root. Confirmed timeouts follow the existing dataset retry policy. The retry gets a new run ID with links to the first and previous attempts. Each attempt retains its own evidence.
 
 See the [STEP 6.4 verification report](reports/step6-4-execution-evidence.md).
+
+## STEP 6.5 deterministic checks and budgets
+
+The evaluator records trace schema, CLI completion, environment, explicit Skill injection, response, and integrity independently. Conflicting same-attempt `explicit/ok` and `explicit/error` rows set the injection check to `INCONCLUSIVE`. A timeout can retain a passing injection check. A known required PowerShell initialization error blocks the case. The same error on an optional tool degrades the environment check and adds a warning. The batch's `plugin_function_failures` counts observed functional failures after trustworthy completion and injection. Use `verdict` and `error_categories` for QA and failure classification.
+
+Optional fields under `expected` are included in the frozen expectation hash.
+
+| Field | Behavior |
+|---|---|
+| `response_sections` | Exact list of Markdown ATX heading titles in order, with heading count enforced. Fenced code is ignored. |
+| `response_schema` | Validates the entire response as strict JSON. Supports the `type` keyword, object `properties`, `required` and boolean `additionalProperties`, and array `items`. Subschemas use the same keywords. |
+| `forbidden_tools` | Disjoint list of forbidden launcher names, evaluated against observed command events. |
+
+The optional `budget` mapping in `config/qa-config.yaml` accepts positive integers. Defaults are `version_seconds: 10`, `preflight_seconds: 60`, `model_seconds: 180`, `batch_seconds: 1800`, `cleanup_seconds: 15`, `max_cases: 20`, and `max_launches: 40`. The model subprocess uses the smallest of its case timeout, stage limit, and time remaining before the batch's cleanup reserve. Preflight probes use their remaining stage time. The reserve leaves time for process termination and evidence writes. Filesystem operations and OS teardown can extend elapsed time. Cases and retries that cannot start receive a `BUDGET_EXHAUSTED` record and retain links to earlier attempts. Batch reports include the first unsuccessful run ID, recovery status, and observed token usage. Cost is `NOT_OBSERVABLE`.
+
+See the [STEP 6.5 verification report](reports/step6-5-deterministic-validation.md).
+
+## STEP 6.6 independent semantic evaluation
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode evaluate --plan approved-plan.json --plan-id <approved-plan-id> --batch-id <batch-id> --judge-model <approved-model-id>
+```
+
+Evaluation reads the original frozen plan, dataset, source excerpts and saved artifacts from a batch executed with that plan. It checks the batch plan reference, case hashes and indexed evidence for each attempt before sending eligible semantic criteria to the judge. The rubric contract and evaluator prompt have version 1, with a frozen rubric hash per case and a prompt hash per evaluation. The OpenAI adapter needs `OPENAI_API_KEY` and submits each request to the Responses API in a fresh context with storage disabled and an empty tool list. The evaluator instructions and the serialized source excerpt, case input and Plugin response occupy separate request fields. Use an approved model and credentials when the evidence can be sent to that service. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+
+For local controlled validation, replace `--judge-model <approved-model-id>` with `--judge-fixture <file.json>`. The JSON object maps run IDs to evaluator results with a `judgments` array. Each row includes `assertion_id`, `verdict`, `rationale` and `quotes`. The report labels these results as fixture observations. For model requests, it records the requested and observed model IDs separately.
+
+The evaluation requires an exact, uniquely locatable response quote for each conclusive criterion. It records the matched byte ranges and their evidence hashes, along with the frozen source reference. Missing rubrics, unverifiable source excerpts and unsupported citations produce `INCONCLUSIVE`. Attempts without observable valid responses remain `NOT_OBSERVABLE`. Every original runtime verdict and expectation stays in its original record.
+
+Each evaluation creates `artifacts/metadata/evaluation-<id>/` with a start record, `evaluation.json` and `report.md`. Pass `--previous-evaluation <evaluation-id>` with the same batch and plan to retry from saved evidence or obtain a separate judgment. The new record links the earlier one and checks the evidence fingerprint. Conflicting conclusive judgments within that chain leave the criterion `INCONCLUSIVE`. Judge errors return 2 and preserve available results. A handled interruption returns 130. A completed report returns 0 regardless of the recorded semantic verdicts. A hard stop can leave only the start record. See the [STEP 6.6 verification report](reports/step6-6-semantic-evaluation.md).

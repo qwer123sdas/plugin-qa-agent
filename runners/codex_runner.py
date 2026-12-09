@@ -21,7 +21,8 @@ import tomllib
 import uuid
 
 from . import attempt_evidence, qa_evidence, telemetry
-from .contracts import ContractError, PlanRef, verify_request
+from .budget import Exhausted, Limits, remaining
+from .contracts import ContractError, PlanRef, strict_json, verify_request
 from .integrity import PreparedInputs, RunIntegrity, file_manifest, read_regular, verdict as integrity_verdict
 from .recovery import LaunchBlocked, launch_gate
 
@@ -62,6 +63,11 @@ class RunRequest:
     first_run_id: str | None = None
     previous_run_id: str | None = None
     skill_discovery: str = "NOT_OBSERVABLE"
+    response_sections: tuple[str, ...] = ()
+    response_schema: dict | None = None
+    forbidden_tools: tuple[str, ...] = ()
+    limits: Limits = Limits()
+    work_deadline: float | None = None
 
 
 @dataclass(frozen=True)
@@ -236,18 +242,14 @@ def parse_events(stdout: bytes) -> tuple[list[tuple[bytes, dict]], list[int]]:
         if not line.strip():
             continue
         try:
-            event = json.loads(line)
+            event = strict_json(line)
         except (ValueError, UnicodeError):
             invalid_lines.append(number)
             continue
         if isinstance(event, dict) and isinstance(event.get("type"), str):
             events.append((line, event))
-            if event["type"] in {"item.started", "item.updated", "item.completed"}:
-                item = event.get("item")
-                if (not isinstance(item, dict) or not isinstance(item.get("type"), str)
-                        or (item["type"] == "command_execution"
-                            and (not isinstance(item.get("id"), str) or not item["id"]))):
-                    invalid_lines.append(number)
+            if not qa_evidence.event_schema_valid(event):
+                invalid_lines.append(number)
         else:
             invalid_lines.append(number)
     return events, invalid_lines
@@ -258,8 +260,12 @@ def execution_status(exit_code: int, events: list[tuple[bytes, dict]], stderr: b
     if exit_code == 0 and not any(event["type"] == "turn.failed" for event in errors):
         return "exited_zero"
     diagnostics = stderr.decode("utf-8", errors="replace") + "\n" + json.dumps(errors)
+    failures = [event.get("error", event) for event in errors]
+    codes = {failure["code"].casefold() for failure in failures
+             if isinstance(failure, dict) and isinstance(failure.get("code"), str)}
+    http = [failure.get("status_code") for failure in failures if isinstance(failure, dict)]
     auth = re.search(
-        r"\b(?:401 Unauthorized|status(?: code)?\s*:?\s*401|invalid_api_key|"
+        r"\b(?:HTTP\s+401|401 Unauthorized|status(?: code)?\s*:?\s*401|invalid_api_key|"
         r"authentication failed|not logged in|missing (?:openai )?api key)\b",
         diagnostics, re.IGNORECASE,
     )
@@ -269,10 +275,22 @@ def execution_status(exit_code: int, events: list[tuple[bytes, dict]], stderr: b
         r"you(?:'|’|\\u2019)ve hit your usage limit)\b",
         diagnostics, re.IGNORECASE,
     )
+    auth = bool(auth or 401 in http)
+    limit = bool(limit or 429 in http)
+    hard_quota = bool(re.search(r"\b(?:insufficient_quota|usage_limit_reached|usage limit (?:reached|exceeded))\b",
+                                diagnostics, re.IGNORECASE))
     if auth and not limit:
         return "authentication_failed"
     if limit and not auth:
+        if not hard_quota and (429 in http or "rate_limit_exceeded" in codes):
+            return "rate_limited"
         return "usage_limited"
+    if not (auth or limit) and (
+        codes & {"econnreset", "econnrefused", "etimedout", "eai_again", "connection_reset", "network_timeout"}
+        or re.search(r"\b(?:connection reset by peer|temporary failure in name resolution|"
+                     r"connection timed out|network is unreachable)\b", diagnostics, re.IGNORECASE)
+    ):
+        return "transient_network_error"
     startup_error = stderr.decode("utf-8", errors="replace").casefold()
     if not events and (
         "failed to initialize in-process app-server client" in startup_error
@@ -389,7 +407,7 @@ class LaunchNotStarted(OSError):
 
 
 def launch(command: list[str], cwd: Path, env: dict[str, str], prompt: str,
-           stdout: Path, stderr: Path, timeout: int) -> tuple[int | None, str | None]:
+           stdout: Path, stderr: Path, timeout: float) -> tuple[int | None, str | None]:
     with tempfile.TemporaryFile(dir=cwd.parent) as stdin, stdout.open("xb") as out, stderr.open("xb") as err:
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
@@ -493,6 +511,8 @@ def run(request: RunRequest) -> RunResult:
     auth_mode = "NOT_OBSERVABLE"
     status = "unclassified_error"
     process_status = None
+    model_timeout = None
+    budget_stage = None
     plan_error = None
     events = []
     trace_errors = []
@@ -547,9 +567,10 @@ def run(request: RunRequest) -> RunResult:
                 env = isolated_environment(home)
                 probe_env = {key: value for key, value in env.items() if key != "CODEX_API_KEY"}
                 try:
+                    version_timeout = remaining(request.work_deadline, request.limits.version_seconds, "version")
                     probe = subprocess.run(
                         [*executable, "--version"], cwd=workspace, env=probe_env,
-                        capture_output=True, stdin=subprocess.DEVNULL, timeout=10, check=False,
+                        capture_output=True, stdin=subprocess.DEVNULL, timeout=version_timeout, check=False,
                     )
                 except subprocess.TimeoutExpired as exc:
                     for stream in ("stdout", "stderr"):
@@ -610,11 +631,14 @@ def run(request: RunRequest) -> RunResult:
                                 artifacts["evidence_start"] = publish_run_json(
                                     metadata_dir / "evidence-start.json", start_index, api_key,
                                 )
+                                model_timeout = remaining(request.work_deadline,
+                                                          min(request.timeout_seconds, request.limits.model_seconds),
+                                                          "model")
                                 publish_run_json(metadata_dir / "launch-reservation.json", {"run_id": run_id}, api_key)
                                 launch_attempted = True
                                 try:
                                     exit_code, cleanup = launch(command, workspace, env, request.prompt,
-                                                                stdout, stderr, request.timeout_seconds)
+                                                                stdout, stderr, model_timeout)
                                     process_started = True
                                 except LaunchNotStarted:
                                     process_started = False
@@ -689,8 +713,13 @@ def run(request: RunRequest) -> RunResult:
             status, plan_error, error = "integrity_failed", exc.code, str(exc)
         except LaunchBlocked as exc:
             status, error = "launch_blocked", str(exc)
+        except Exhausted as exc:
+            status, error, budget_stage = "budget_exhausted", str(exc), exc.stage
         except subprocess.TimeoutExpired:
-            status = "version_probe_timeout"
+            if request.work_deadline is not None and time.monotonic() >= request.work_deadline:
+                status, budget_stage = "budget_exhausted", "version"
+            else:
+                status = "version_probe_timeout"
         except RuntimeCleanupError as exc:
             status = "cleanup_failed"
             runtime_cleanup_error = str(exc)
@@ -712,26 +741,24 @@ def run(request: RunRequest) -> RunResult:
         )
         if "end" in integrity.paths:
             artifacts["integrity"] = integrity.paths["end"]
-        try:
-            evaluation = qa_evidence.evaluate(
-                [event for _, event in events], process_status or status, skill_loading, response, request.required_tools,
-                os.name == "nt", request.response_contains, request.response_excludes, request.optional_tools,
-                trace_errors, exit_code,
-            )
-        except Exception as exc:
-            evaluation = {"verdict": "ERROR", "reason": f"QA evaluation failed ({type(exc).__name__})"}
-        evaluation["integrity"] = {
+        integrity_checks = {
             name: integrity_result[name]
             for name in ("original_integrity", "execution_integrity", "evidence_completeness")
         }
-        if "FAIL" in (integrity_result["original_integrity"], integrity_result["execution_integrity"]):
-            evaluation.update(verdict="ERROR", reason="Run integrity check failed")
-        elif output_errors:
-            evaluation.update(verdict="ERROR", reason="Run evidence could not be preserved")
-        elif evaluation["verdict"] == "PASS" and any(status != "PASS" for status in evaluation["integrity"].values()):
-            evaluation.update(verdict="INCONCLUSIVE", reason="Required integrity evidence is incomplete")
+        try:
+            evaluation = qa_evidence.evaluate(
+                [event for _, event in events], status, skill_loading, response, request.required_tools,
+                os.name == "nt", request.response_contains, request.response_excludes, request.optional_tools,
+                trace_errors, exit_code,
+                response_sections=request.response_sections, response_schema=request.response_schema,
+                forbidden_tools=request.forbidden_tools, integrity=integrity_checks, output_errors=output_errors,
+            )
+        except Exception as exc:
+            evaluation = {"verdict": "ERROR", "reason": f"QA evaluation failed ({type(exc).__name__})",
+                          "error_categories": ["EVALUATOR_ERROR"], "plugin_function": qa_evidence.UNKNOWN}
+        evaluation["integrity"] = integrity_checks
         if status == "launch_blocked":
-            evaluation.update(verdict="BLOCKED", reason=error)
+            evaluation.setdefault("reason", error)
         checks = evaluation.get("checks", {})
         checks["skill_discovery"] = request.skill_discovery
         index = attempt_evidence.index(
@@ -739,7 +766,8 @@ def run(request: RunRequest) -> RunResult:
             result={"execution_status": status, "exit_code": exit_code,
                     "process_status": process_status or "NOT_OBSERVABLE", "termination": cleanup,
                     "termination_confirmed": termination_confirmed, "process_started": process_started,
-                    "qa_verdict": evaluation["verdict"],
+                    "qa_verdict": evaluation["verdict"], "plugin_function": evaluation["plugin_function"],
+                    "error_categories": evaluation["error_categories"],
                     "observed_cli_version": version or "NOT_OBSERVABLE", "observed_model": observed_model,
                     "auth_mode": auth_mode},
             checks={**checks, "skill_staging": integrity.pre_launch["status"]},
@@ -747,13 +775,22 @@ def run(request: RunRequest) -> RunResult:
             partial_streams=status == "interrupted" or process_status == "timeout" or termination_confirmed is False,
             saved_artifacts=artifacts,
         )
-        if evaluation["verdict"] == "PASS" and index["collection_status"] != "PASS":
-            evaluation.update(verdict="INCONCLUSIVE", reason="Required indexed evidence is incomplete")
+        if evaluation["plugin_function"] in {"PASS", "FAIL"} and index["collection_status"] != "PASS":
+            evaluation.update(verdict="INCONCLUSIVE", plugin_function=qa_evidence.UNKNOWN,
+                              reason="Required indexed evidence is incomplete")
+            evaluation["error_categories"] = [category for category in evaluation["error_categories"]
+                                              if not category.startswith("PLUGIN_")]
             index["result"]["qa_verdict"] = evaluation["verdict"]
+            index["result"]["plugin_function"] = evaluation["plugin_function"]
+            index["result"]["error_categories"] = evaluation["error_categories"]
         try:
             artifacts["evidence_index"] = publish_run_json(metadata_dir / "evidence-index.json", index, api_key)
         except OSError:
-            evaluation.update(verdict="ERROR", reason="Evidence index could not be published")
+            evaluation.update(verdict="ERROR", plugin_function=qa_evidence.UNKNOWN,
+                              reason="Evidence index could not be published")
+            evaluation["error_categories"] = ["EVIDENCE_STORAGE", *(
+                category for category in evaluation["error_categories"] if not category.startswith("PLUGIN_")
+            )]
         runtime_qa = evaluation["verdict"]
         if runtime_qa not in {"PASS", "FAIL", "BLOCKED"}:
             runtime_qa = "FAIL" if process_status == "unclassified_error" and exit_code else "BLOCKED"
@@ -783,11 +820,13 @@ def run(request: RunRequest) -> RunResult:
                            if os.name == "nt" else os.uname().release),
             "sandbox_mode_requested": request.sandbox_mode, "skill_loading": skill_loading,
             "qa_evaluation": evaluation, "runtime_qa": runtime_qa,
+            "budget": {"model_timeout_seconds": model_timeout, "exhausted_stage": budget_stage},
+            "cost": qa_evidence.UNKNOWN,
             "token_usage": next(({
                 key: event["usage"][key] for key in ("input_tokens", "cached_input_tokens", "output_tokens")
                 if type(event["usage"].get(key)) is int
             } for _, event in reversed(events) if event["type"] == "turn.completed"
-                 and isinstance(event.get("usage"), dict)), "NOT_OBSERVABLE"),
+                 and isinstance(event.get("usage"), dict) and qa_evidence.event_schema_valid(event)), "NOT_OBSERVABLE"),
         }
         if request.plan_ref:
             metadata["schema_version"] = request.plan_ref.schema_version
