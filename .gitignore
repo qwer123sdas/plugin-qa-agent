@@ -28,3 +28,8 @@ credentials.json
 !/reports/step6-4-execution-evidence.md
 !/reports/step6-5-deterministic-validation.md
 !/reports/step6-6-semantic-evaluation.md
+!/reports/step8-auto-repair.md
+!/reports/step9-6-prompt-coach-e2e.md
+!/reports/step9-8-prompt-coach-e2e.md
+!/reports/step9-9-judge-reliability-and-regression.md
+!/reports/step9-9-prompt-coach-e2e.md

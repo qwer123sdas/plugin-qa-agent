@@ -2,6 +2,8 @@
 
 The Python orchestrator runs a target's JSONL cases sequentially through Codex CLI. Each attempt uses a disposable runtime workspace and produces a separate evidence record. Runtime QA uses structured evidence and deterministic response assertions. ChatGPT Host QA remains a separate verification effort.
 
+The [0.1.0 release verification](release/verification-0.1.0.md) records the current release decision, live runtime results, supported configuration, and open gaps.
+
 ## Environment
 
 - Python 3.11 or later and Codex CLI 0.174.0. The runner checks the CLI version before sending input. Reverify the command and isolation settings before updating the version in the config.
@@ -150,16 +152,232 @@ The optional `budget` mapping in `config/qa-config.yaml` accepts positive intege
 
 See the [STEP 6.5 verification report](reports/step6-5-deterministic-validation.md).
 
-## STEP 6.6 independent semantic evaluation
+## STEP 7.1 rule-based evaluation
+
+Add rules under a JSONL case's `expected.rules`. The original expectation fields and `required_tools` also compile into rules. Rule IDs must be unique within a case. Use the original case and dataset when replaying a run. The evaluator checks the recorded input and expectation digests, the run profile, and the case and attempt identities.
+
+```json
+[
+  {"rule_id": "ordered-headings", "kind": "response_sections", "expected": ["Summary", "Details"]},
+  {"rule_id": "contains-reference", "kind": "response_contains", "expected": "Reference"},
+  {"rule_id": "no-placeholder", "kind": "response_excludes", "expected": "TODO"},
+  {"rule_id": "preflight-record", "kind": "required_evidence", "expected": "preflight"}
+]
+```
+
+| Kind | Expected value |
+|---|---|
+| `response_sections` | Exact ordered Markdown heading titles. Headings inside code fences are ignored. |
+| `response_format` | `json` for strict JSON or `single_line` for a single line. |
+| `response_schema` | The STEP 6.5 JSON schema subset. |
+| `response_contains`, `response_excludes` | A case-sensitive literal substring. |
+| `required_tool`, `forbidden_tool` | A normalized launcher name, such as `powershell`. The top-level `required_tools` field also controls preflight. |
+| `required_evidence` | An indexed artifact kind, such as `preflight` or `evidence_start`. |
+
+Every evaluation checks runtime completion, Skill discovery and explicit injection, original and workspace integrity, required evidence, and agreement between the saved response and the terminal trace. References contain artifact-root-relative paths, hashes, sizes, and collection metadata. Each rule result records `rule_id`, `status`, `expected`, `actual`, `reason`, and `evidence_refs`. A confirmed Plugin violation is `FAIL`. Runtime prerequisites and known host failures can produce `BLOCKED`. Missing or partial evidence produces `INCONCLUSIVE` when the run has no higher-priority failure. Invalid references and integrity failures produce `ERROR`. The report preserves the category for each affected rule.
+
+Smoke and approved-plan batches use the rule verdict for cases with `expected.rules` and write `rule_evaluation` and `step6_verdict` per attempt in `batch.json`. To replay an existing run offline, including a legacy STEP 6 case, use the following command. `--artifact-root` is optional and accepts a project-relative directory for archived evidence.
+
+```powershell
+python -B run_qa.py --mode rules --target prompt-coach --run-id <run-id> --test-id <case-id> --dataset datasets/prompt-coach/step5-runtime.jsonl
+```
+
+Replay writes `artifacts/metadata/rules-<id>/evaluation.json`. It returns `0` for `PASS`, `2` for `ERROR` or invalid arguments, and `1` for the other verdicts.
+
+## STEP 7.2 independent LLM judge
 
 ```powershell
 python -B run_qa.py --target prompt-coach --mode evaluate --plan approved-plan.json --plan-id <approved-plan-id> --batch-id <batch-id> --judge-model <approved-model-id>
 ```
 
-Evaluation reads the original frozen plan, dataset, source excerpts and saved artifacts from a batch executed with that plan. It checks the batch plan reference, case hashes and indexed evidence for each attempt before sending eligible semantic criteria to the judge. The rubric contract and evaluator prompt have version 1, with a frozen rubric hash per case and a prompt hash per evaluation. The OpenAI adapter needs `OPENAI_API_KEY` and submits each request to the Responses API in a fresh context with storage disabled and an empty tool list. The evaluator instructions and the serialized source excerpt, case input and Plugin response occupy separate request fields. Use an approved model and credentials when the evidence can be sent to that service. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+The judge reads the frozen case and verified evidence for each completed Codex Runtime QA attempt. It evaluates user intent, Plugin instruction compliance, semantic accuracy, appropriateness and completeness, unnecessary execution or answer generation, and unnecessary explanation or repetition. It also evaluates each frozen semantic assertion using its bound expectation and rubric. The exact criteria and output schema are in [judge_rubric.py](runners/judge_rubric.py).
 
-For local controlled validation, replace `--judge-model <approved-model-id>` with `--judge-fixture <file.json>`. The JSON object maps run IDs to evaluator results with a `judgments` array. Each row includes `assertion_id`, `verdict`, `rationale` and `quotes`. The report labels these results as fixture observations. For model requests, it records the requested and observed model IDs separately.
+Set `CODEX_API_KEY` and select an approved model with Structured Outputs support. Each request uses a fresh Responses API context with an empty tool list and storage disabled. The request sends the test input, bound expectations, relevant verified Plugin guidance, saved response and summaries of observed actions in a JSON data field separate from the evaluator instructions. Action summaries carry a local citation ID, event type and available status or launcher name. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
-The evaluation requires an exact, uniquely locatable response quote for each conclusive criterion. It records the matched byte ranges and their evidence hashes, along with the frozen source reference. Missing rubrics, unverifiable source excerpts and unsupported citations produce `INCONCLUSIVE`. Attempts without observable valid responses remain `NOT_OBSERVABLE`. Every original runtime verdict and expectation stays in its original record.
+The output has a `judgments` array with one row per supplied criterion ID. Each row contains `assertion_id`, `verdict` (`PASS`, `FAIL`, or `INCONCLUSIVE`), `rationale`, `quotes`, and `execution_evidence_ids`. Conclusive rows require a uniquely locatable response quote or verified execution reference. The engine saves citations as hash-bound byte ranges and marks unsupported judgments `INCONCLUSIVE`.
 
-Each evaluation creates `artifacts/metadata/evaluation-<id>/` with a start record, `evaluation.json` and `report.md`. Pass `--previous-evaluation <evaluation-id>` with the same batch and plan to retry from saved evidence or obtain a separate judgment. The new record links the earlier one and checks the evidence fingerprint. Conflicting conclusive judgments within that chain leave the criterion `INCONCLUSIVE`. Judge errors return 2 and preserve available results. A handled interruption returns 130. A completed report returns 0 regardless of the recorded semantic verdicts. A hard stop can leave only the start record. See the [STEP 6.6 verification report](reports/step6-6-semantic-evaluation.md).
+Each evaluation writes a start record, `evaluation.json` and `report.md` under `artifacts/metadata/evaluation-<id>/`. The JSON includes requested and observed models, request settings, rubric and prompt versions and hashes, schema and input hashes, per-attempt duration and observed token use, and categorized errors. A semantic failure requires a supported failure on a common criterion or a governing case assertion. Mandatory and forbidden case assertions govern when present. The original runtime verdict remains available alongside it. Missing eligible runtime evidence is recorded as `NOT_OBSERVABLE`, and judge failures produce `INCONCLUSIVE` with exit code 2. A handled interruption returns 130. A completed report returns 0 regardless of its semantic verdicts.
+
+Use `--previous-evaluation <evaluation-id>` to retry against the same batch, plan, evidence and judge contract. Conflicting conclusive votes from the same adapter type make that criterion `INCONCLUSIVE`. A new version 2 evaluation starts a fresh chain after a STEP 6.6 evaluation.
+
+For offline verification, replace `--judge-model` with `--judge-fixture <file.json>`, which maps run IDs to version 2 judgment objects. Fixture votes are recorded with fixture provenance. The default suite uses local fixtures and mock HTTP responses. The opt-in live test uses a synthetic injection case and requires `CODEX_API_KEY` and `PLUGIN_QA_LIVE_JUDGE_MODEL` set to an approved model.
+
+```powershell
+python -B -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -p judge_live.py -v
+```
+
+See the [STEP 6.6 verification report](reports/step6-6-semantic-evaluation.md) for the earlier evaluator.
+
+## STEP 7.3 unified evaluation
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode unified --plan approved-plan.json --plan-id <approved-plan-id> --batch-id <batch-id> --judge-model <approved-model-id>
+```
+
+Unified evaluation reads an approved-plan batch and replays STEP 7.1 against its indexed evidence. The runtime gate verifies attempt identity, successful child and trace completion, Skill discovery and injection, source and workspace integrity, evidence completeness, and the saved final response. STEP 7.2 runs only after those gates pass. A verified deterministic violation can still be evaluated semantically to record both observations.
+
+Runtime gates, common semantic quality criteria and `must` or `forbidden` semantic assertions are required. A `should` semantic assertion or an `optional_tools` check is advisory. Dataset rules are required by default and accept `"required": false` for advisory checks. Legacy expectation fields are required unless all their deterministic bindings are `should`. Required assertions that lack an automated observation are unresolved. Advisory results stay in the report and do not change the final verdict.
+
+The following transitions apply in order for each attempt.
+
+| Condition | Final verdict |
+| --- | --- |
+| Runtime evidence conflicts, integrity fails, or the child fails without a known blocker | `ERROR` in the runtime domain |
+| Frozen case is confirmed skipped | `SKIPPED` |
+| Runtime prerequisite, Skill injection, or known host condition blocks evaluation | `BLOCKED` in the runtime domain |
+| Runtime validity or completion remains unconfirmed | `INCONCLUSIVE` in the runtime domain |
+| Valid runtime and a confirmed failure on any required rule or semantic criterion | `FAIL` in the Plugin domain |
+| Valid runtime and invalid evidence for an additional required check | `ERROR` in the runtime domain |
+| Valid runtime and a required check blocked by the host | `BLOCKED` in the runtime domain |
+| A required observation is unresolved, the judge is unavailable, or conclusive judge votes disagree on a required item | `INCONCLUSIVE` |
+| All applicable required checks pass | `PASS` |
+
+The report records supporting checks, their domains, and disagreements. An LLM `PASS` cannot clear a deterministic `FAIL`. Judge errors can coexist with an independently established Plugin failure. A case uses its last runtime attempt for aggregation and retains the earlier attempts. The batch counts final case verdicts. Its verdict uses `ERROR` → `FAIL` → `BLOCKED` → `INCONCLUSIVE` → `PASS` in priority order, with `SKIPPED` for an all-skipped batch. The CLI returns 0 for a passing or all-skipped batch, 1 for other completed decisions, 2 for evaluation or evidence errors, and 130 for interruption.
+
+### STEP 8.1 Failure analysis
+
+```powershell
+python run_qa.py --target prompt-coach --mode analyze --evaluation-id <evaluation-id> --plan <frozen-plan.json> --plan-id <plan-id>
+```
+
+Use an evaluation produced by `--mode unified` with its original frozen plan. Analysis replays deterministic observations from the stored STEP 6 evidence and revalidates citations on semantic failures. It writes `artifacts/metadata/analysis-<id>/failure-analysis.json` and returns 0 for a completed analysis or 2 for invalid inputs or a session-level interruption. Each attempt records findings with certainty, evidence references, applicable requirements and source line ranges, and repair eligibility. A confirmed behavior violation can have an undetermined source cause.
+
+Automatic selection requires a corroborated Plugin file defect on the final attempt. The current detector recognizes a frozen requirement linking to a missing relative Markdown document when the staged file inventory and an observed, failed `cat` read corroborate the same path. Runtime and judge errors, integrity violations, conflicting criteria and unresolved evidence exclude the attempt from selection. The report records candidate files and locations. Analysis reads the Plugin and preserved evidence and writes only the new report.
+
+Each evaluation creates a new `artifacts/metadata/evaluation-<id>/` directory with a start record, `evaluation.json` and `report.md`. Attempt records carry `run_id`, `attempt_id` (the existing per-attempt run UUID), the index's one-based `attempt_number` and a hash-bound evidence index reference. Re-run the command with the same batch and plan to re-evaluate saved evidence without relaunching the Plugin. Use `--previous-evaluation <evaluation-id>` to link the previous evaluation, compare independent judge votes, and verify that the evidence and judge input still match. Use `--judge-fixture` in place of `--judge-model` for offline verification.
+
+```powershell
+python -B -m unittest discover -s tests -p test_semantic.py -v
+```
+
+### STEP 8.2 Candidate repair
+
+Use the original frozen plan and the analysis ID produced by STEP 8.1. Set `CODEX_API_KEY` and select a Structured Outputs model approved for the Plugin source.
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode repair --analysis-id <analysis-id> --plan <frozen-plan.json> --plan-id <plan-id> --repair-model <model-id>
+```
+
+The engine replays the analysis, verifies the registered release and source hashes, and derives an allowlist from confirmed missing Markdown references. The model receives the relevant Skill guidance and the missing reference location and returns Markdown or requests review. It has no tools, case inputs, fixed expectations or judge criteria. The engine copies the verified release into a private staging directory and adds only the allowlisted files. It checks the complete candidate manifest and revalidates the source and evidence before moving the candidate into `workspace/candidates/repair-<id>/`.
+
+Each attempt has a unique ID and local candidate version based on the registered version. The release manifests retain their registered version. The CLI prints `artifacts/metadata/repair-<id>/repair.json`. That directory retains the plan, model receipts, and, once staging has been verified, the file hashes and `changes.diff`. Before committing the workspace, the engine records `repair-prepared.json` with the expected candidate path and hash. A successful run records `APPLIED` and exits 0. Rejected runs exit 2 and retain their available evidence. An interrupted run returns 130. Candidate runtime QA requires a separate run, and this command performs no publishing.
+
+```powershell
+# Model request contract. The live test requires CODEX_API_KEY and PLUGIN_QA_LIVE_REPAIR_MODEL.
+python -B -m unittest discover -s tests -p test_repair_model.py -v
+# Real local file changes with a deterministic model proposal and preserved fixture execution evidence.
+python -B -m unittest discover -s tests -p test_semantic.py -k compound -v
+```
+
+### STEP 8.3 Regression testing
+
+Use the `repair_id` from an `APPLIED` STEP 8.2 receipt, the original frozen plan, and an approved live STEP 7 judge model. Set `CODEX_API_KEY` to a credential authorized for both the Codex Runtime and the judge model on the Responses API. Enable runtime telemetry to verify explicit Skill injection and observe the runtime model.
+
+```powershell
+$env:PLUGIN_QA_CAPTURE_TELEMETRY = '1'
+python -B run_qa.py --target prompt-coach --mode regression --repair-id $repairId --plan $frozenPlan --plan-id $approvedPlanId --judge-model $approvedJudgeModel
+```
+
+The engine validates the candidate manifest and repair evidence, then runs every case in the approved plan against both versions. This covers historical failures and passes, including related functionality and boundary cases defined in the plan. A derived candidate execution plan binds the candidate bytes and version while retaining the frozen dataset, input and expectation hashes, and evaluation criteria. The runner stages the Skill in an isolated workspace, and STEP 7 checks observed injection, integrity, responses and rubric verdicts.
+
+The engine runs two paired rounds, reversing version order in the second round. STEP 7 independently judges each eligible response twice. Disagreement on the same response is reported separately from variation across fresh runs. The engine confirms a regression when the same check goes from PASS to FAIL in both rounds with agreement on each response and compatible observed runtime and judge profiles. Every frozen case is required. A candidate receives `VERIFIED` only when every case passes with a stable comparison and the final integrity checks pass. A required failure or blocker in either round prevents verification.
+
+The CLI prints `artifacts/metadata/regression-<id>/regression.json`, which records the candidate version, source changes, historical verdicts, paired results, and references to full runtime and STEP 7 artifacts. Each run preserves its own report and progress records. Exit codes are `0` for `VERIFIED`, `1` for `NOT_VERIFIED`, `2` for an input or evidence error, and `130` for an interruption. Verification is recorded locally in the regression report.
+
+### STEP 8.4 Auto Repair Loop
+
+Use an approved frozen plan, `CODEX_API_KEY`, and Runtime telemetry. The repair and judge model IDs must be approved for the supplied Plugin guidance and evaluation data.
+
+```powershell
+$env:PLUGIN_QA_CAPTURE_TELEMETRY = '1'
+python -B run_qa.py --target prompt-coach --mode auto-repair --plan $frozenPlan --plan-id $approvedPlanId --repair-model $approvedRepairModel --judge-model $approvedJudgeModel --max-seconds 1800 --max-tokens 300000
+```
+
+The loop runs the original plan and analyzes the observed failure. The initial repair policy adds missing Markdown references supported by frozen source lines and verified Runtime evidence. A frozen `required_reference` rule can check that a Skill-relative Markdown path exists in the verified staged Skill manifest. Each candidate is built from its verified parent and compared against fresh parent runs using the STEP 8.3 paired regression policy. The loop can attempt at most three repairs. Runtime retries follow the frozen case policy and are counted separately.
+
+The default shared budget is 1,800 seconds and 300,000 observed tokens across Runtime, repair, and judge calls. With `--max-cost-microusd`, the loop holds before a call whose price cannot be established. Strict spending mode also requires a pre-call token bound. The loop preserves observed usage and records the budget stage when it stops. Process cleanup and evidence writes can finish after the work deadline.
+
+The CLI prints `artifacts/metadata/auto-repair-<id>/auto-repair.json`. Iteration receipts link the analysis, parent and candidate versions, patch, batch evidence, judgments, and regression outcome. A verified candidate is recorded as `PENDING_APPROVAL` in the local receipt. Exit code `0` indicates a candidate awaiting approval or an original baseline that already passed. Exit code `1` indicates a held loop and `130` indicates interruption.
+
+## STEP 9.1 End-to-end QA
+
+Start from a local release snapshot registered by the target configuration. Run the full Codex Runtime pipeline with an approved plan, or supply an approved requirement and case spec to freeze the selected JSONL in the same command.
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode pipeline --plan approved-plan.json --plan-id <plan-id> --judge-model <judge-model> --repair-model <repair-model>
+python -B run_qa.py --target prompt-coach --mode pipeline --plan-spec approved-spec.json --dataset datasets/prompt-coach/step5-runtime.jsonl --judge-model <judge-model> --no-repair
+```
+
+| Option | Required input | Execution |
+| --- | --- | --- |
+| `--no-repair` | Approved plan or spec and Judge model | Runs the baseline and analyzes failures. Candidate creation and regression stay disabled. |
+| `--evaluate-only` | Frozen plan, plan ID, `--batch-id`, Judge model | Replays saved Runtime evidence and runs unified evaluation. Uses `CODEX_API_KEY` for the Judge. |
+| `--regression-only` | Frozen baseline plan, plan ID, candidate, Judge model | Runs paired regression on an applied repair or a manifest-pinned local candidate. Uses `CODEX_API_KEY`. |
+| `--resume-pipeline <pipeline-id>` | Target ID and the ID printed when the run started | Uses saved options, checkpointed cases and completed model receipts. An approval can be supplied on resume when the pipeline is waiting for its first approved plan. |
+
+Full QA uses the existing dedicated Runtime configuration and `CODEX_API_KEY` for its Judge and repair worker. The plan, dataset, Runtime settings and evaluation policy must match their checkpoints on resume. For a draft-first run, use `--fixture-response` with the STEP 6.3 adapter and optionally `--skill` and `--regression-dataset`. The pipeline saves the validated draft and returns `AWAITING_APPROVAL`. Review the draft and resume with an approved spec and dataset or an approved plan and ID. The [plan contract](docs/step6-1-contract.md) defines those inputs.
+
+For a local candidate, supply `--candidate-path` under the configured `workspace_root/candidates`, its file manifest SHA-256 with `--candidate-sha256`, and one or more frozen IDs with `--priority-case`. The pipeline binds the candidate and builds a separate execution plan using the approved cases and expectations. When the approved plan uses a different CLI version from the project default, set `--approved-cli-version` to the approved value. Use `--windows-profile mxc` to bind read-only MXC execution plans and require matching preflight evidence.
+
+Resume the same pipeline with `--regression-stage plan` for a call-free slot inventory or `--regression-stage runtime-probe` for one Runtime attempt on the first priority case. After the Runtime probe completes and Judge service is available, use `--regression-stage priority` to evaluate the priority cases. After those cases pass both judgments, `--regression-stage full` continues the paired rounds. `--preserved-regression` imports compatible evidence. A confirmed Judge 429 keeps its receipt and accepts one additional attempt for that slot only when `--retry-rejected-judge` is supplied after service recovery.
+
+| Stage | Handoff and failure behavior |
+| --- | --- |
+| Source registration | Verifies the local package and source metadata against the release manifest. Invalid snapshots stop before Runtime. |
+| Requirements and plan | Validates approved source references, case bindings and required coverage. Saves the approved dataset, case and configuration fingerprints. |
+| Runtime and evidence | Checks the environment before launching cases. Uses the existing disposable Runtime workspace. The batch links preflight results, attempts, traces and responses, including partial evidence. |
+| Evaluation and analysis | Combines deterministic rules and the Judge using the frozen plan. On a failed or blocked baseline, replays available evidence to identify causes and eligible changes. |
+| Candidate and regression | A confirmed repair target can produce one isolated candidate per pipeline run. The existing paired regression policy uses the frozen cases and expectations. A verified candidate ends at `PENDING_APPROVAL`. Source and release files stay protected and publication remains a separate action. |
+
+Each invocation updates `pipeline.json` and `report.md` under `artifacts/metadata/pipeline-<id>/`. The reports link the completed stage receipts and available partial results. Resuming revalidates the linked inputs and leaves completed cases and evaluations in place. Preflight runs again when cases remain to be launched. If a prior child exit or provider request outcome is unconfirmed, the pipeline records `BLOCKED` and preserves the reservation so a resume cannot launch a duplicate.
+
+A versioned regression pipeline can replay a priority Judge recovery bound by its local `judge-recovery.json` checkpoint. It verifies both independent completed receipts against the original request, frozen rubric and preserved Runtime response. Run the call-free `plan` stage to verify the recovered votes and record the priority gate before resuming `full`.
+
+For the next Prompt Coach regression, see the [STEP 9.10 runbook](docs/step9-10-regression-runbook.md). It uses an explicit execution contract to bind revised Judge guidance and verified section observations to the unchanged frozen plan.
+
+When the compound semantic fixture, its setup, the scheduled unified budget test, or the Runtime hard-stop test fails, unittest prints a diagnostic path under `artifacts/metadata/local-test-failures/`. The bundle contains redacted fixture artifacts and subprocess diagnostics captured before the fixture artifact directory is removed.
+
+Exit codes are `0` for pass, skipped-only evaluation or verified candidate awaiting approval, `1` for an unmet QA outcome or pending input, `2` for an input, execution or evidence error, and `130` for an interrupted run. The STEP 9.1 reports cover Codex Runtime QA. ChatGPT Host QA is separate.
+
+## Scheduled QA and recovery
+
+Freeze and approve the plan using the [STEP 6.1 contract](docs/step6-1-contract.md). Register the schedule once with the plan ID, an explicit UTC offset, an interval, and an approved Judge model. Set `CODEX_API_KEY` for scheduled Judge calls. Omit `--judge-model` to run Runtime QA and its deterministic checks only. Use the same QA account, project checkout, configuration and telemetry settings when registering and running.
+
+```powershell
+$start = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+python -B run_qa.py --target prompt-coach --mode schedule-register --schedule daily --plan approved-plan.json --plan-id $approvedPlanId --starts-at $start --every-seconds 86400 --judge-model $approvedJudgeModel --spending-mode observed --max-tokens 120000
+python -B run_qa.py --target prompt-coach --mode schedule-start --schedule daily
+```
+
+`schedule-start` runs in the foreground and can be managed by the host's service supervisor. It checks for the latest due occurrence once a second. On restart, it considers the current occurrence. Earlier missed occurrences can be triggered explicitly. Slot 0 is the first scheduled time, and each following slot adds one interval. Leave out `--slot` on `schedule-run` to trigger the current due slot.
+
+```powershell
+python -B run_qa.py --target prompt-coach --mode schedule-run --schedule daily --slot 0
+python -B run_qa.py --target prompt-coach --mode resume --schedule daily --slot 0
+python -B run_qa.py --target prompt-coach --mode schedule-stop --schedule daily
+```
+
+Ctrl+C stops the foreground worker and requests interruption of its active work. `schedule-stop` retires the schedule and lets an active occurrence finish. Use a new schedule name to register a new definition. Explicit `resume` can inspect or continue a previously started occurrence after retirement. A completed occurrence returns its saved result. Concurrent triggers use the same occurrence ID and the job's OS lock. Keep the checkout's `artifacts/schedules` control directory and the configured evidence root together across restarts. Use one shared checkout for each QA schedule.
+
+Each occurrence keeps its own batch ID, attempt records and report revisions. The CLI prints the result path. `job-result.json` and `job-report.md` link the Runtime report, any unified evaluation, and the previous revision. The completed Runtime projection is also available at `<artifact_root>/metadata/<batch-id>/batch.json` for evaluation replay. Runtime journals link attempts using `first_run_id` and `previous_run_id`. An interrupted report may contain a prefix of the cases. Completed cases and completed Judge receipts are reused after the plan, dataset, inputs, expectations, Runtime configuration and Judge settings are verified.
+
+The process exit checkpoint and a terminal Runtime turn establish separate facts. A timeout with confirmed termination and a terminal turn can still qualify under the frozen case's retry policy. A timeout without a terminal turn leaves model completion unconfirmed. Similarly, a local Judge timeout confirms only the local worker stop when the OS provides exit evidence. The occurrence remains `BLOCKED` while either local termination or the remote outcome is unresolved. Review the linked reservation, process-exit and attempt evidence. Active scheduled Runtime attempts checkpoint up to 128 KiB per stream through the last complete line as redacted `partial-*.log` files. Normal completion and handled interruptions also preserve the standard attempt evidence.
+
+### Time, token and cost limits
+
+The existing `budget.batch_seconds`, `cleanup_seconds`, `preflight_seconds` and `model_seconds` settings apply to a scheduled occurrence. For example, the following Runtime configuration reserves the last 15 seconds for cleanup. Freeze the plan after setting these values.
+
+```yaml
+budget:
+  batch_seconds: 900
+  cleanup_seconds: 15
+  preflight_seconds: 60
+  model_seconds: 120
+```
+
+The time window starts when an occurrence first runs and includes downtime, preflight, Runtime and Judge work. The local Runtime and Judge worker use the remaining work deadline. Cleanup and evidence writes can extend past that deadline. Provider-side cancellation requires separate confirmation.
+
+Token and USD limits are shared across Runtime attempts and independent Judge calls. `--max-cost-microusd 250000` is US$0.25. `--spending-mode strict` is the default. With a token or cost limit, it requires a provider-enforced upper bound for the entire upcoming call. The current integrations return `BLOCKED` for that configuration. In `observed` mode, a token limit blocks subsequent calls at the limit, after an overage, or when a prior call's total usage is unavailable. A single admitted call can exceed the remaining observed token allowance. A configured cost limit blocks when pricing or cost usage cannot be verified. Without a configured token or cost limit, available usage is still recorded and missing values remain `NOT_OBSERVABLE`. Reports show the observed totals, unknown calls, exhausted dimensions and any overage. The budget and unresolved reservations persist across retries and resumes.
+
+The [STEP 10 follow-up verification](release/verification-0.1.0-step10.md) records production Runtime evidence, local process tests and the independent Judge verification status.

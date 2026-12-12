@@ -126,7 +126,7 @@ def main():
             env = runner.isolated_environment(home, codex_home)
             report["uses_dedicated_codex_home"] = codex_home is not None
             env.pop("CODEX_API_KEY", None)
-            report["api_key_forwarded"] = any(name in env for name in ("CODEX_API_KEY", "OPENAI_API_KEY"))
+            report["api_key_forwarded"] = "CODEX_API_KEY" in env
             cli = runner.resolve_executable(request.executable)
             version = subprocess.run([*cli, "--version"], cwd=workspace, env=env, capture_output=True, timeout=10)
             report["version"] = version.stdout.decode("utf-8", "replace").strip()

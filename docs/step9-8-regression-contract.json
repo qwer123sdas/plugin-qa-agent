@@ -1,0 +1,104 @@
+{
+  "version": 2,
+  "parent_plan": {
+    "schema_version": 1,
+    "plan_id": "plan-55e1bedc7a40bb5aa3e5c4cbc315a248d8ac097dddabea2c16d4c13edd08a362",
+    "sha256": "82ffc4dd59f679d5b5d1a522319c16ff14b898f34acab2e0513564230df2aed8"
+  },
+  "parent_contract": {
+    "path": "docs/step9-7-followup-contract.json",
+    "sha256": "b1848c34886665298e7b0d1b6f176d3c3a18c9a103afa121a17846e60edc2cae"
+  },
+  "candidate": {
+    "path": "workspace/candidates/held-step9-5",
+    "sha256": "a02665d1d857981fa8acb04559e2a431035957583f5f89e12d3fa12b58c05501"
+  },
+  "windows_profile": "mxc",
+  "cli_version": "0.177.1",
+  "judge_model": "gpt-5.4-2026-03-05",
+  "judge_binding": "82450b1afac2f9fdbddd5773a9b9a51bcac00bcb35d3c695e66911e5b677b427",
+  "section_prompt_sha256": "3eca65e68df58af41a3b2cb4033a233e00941033d4ad1f76d828d8b073061c06",
+  "approval_required": [],
+  "windows_evidence": {
+    "start": {
+      "path": "artifacts/metadata/step9-7-followup/windows-external/start.json",
+      "sha256": "594a618dcab1f4e8506c26e337dcd294329c1db6d54cd7cfac6ac3b0664a79cc"
+    },
+    "rpc-request": {
+      "path": "artifacts/metadata/step9-7-followup/windows-external/rpc-request.json",
+      "sha256": "133677d976a5b1241958ea12ab280154e5f2492c54e71d296d8126f1bd357ffd"
+    },
+    "rpc-response": {
+      "path": "artifacts/metadata/step9-7-followup/windows-external/rpc-response.json",
+      "sha256": "1332885105a8a0b68a5dcd3ab6874b4f2c956a193643a2c03095fede7f9c6e2e"
+    },
+    "result": {
+      "path": "artifacts/metadata/step9-7-followup/windows-external/result.json",
+      "sha256": "2cc8db3345872cbf1bf5ac7720c8f67d62936bc0f2eb085a34b760855b01f33e"
+    }
+  },
+  "resume_history": {
+    "path": "artifacts/metadata/step9-7/resume.json",
+    "sha256": "19e04d9a09a8acc55eba94e36cb07c263cfe7f42a93d9ad0b6c8460d658d5f5a"
+  },
+  "observations": {
+    "PC-RUNTIME-002": {
+      "rubric_sha256": "7530d0489cacd8043f34856b1714e09f325672ae802943e934acdb6345d931f2",
+      "sections": {
+        "PC-RUNTIME-002-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      },
+      "powershell": true
+    },
+    "PC92-EXCEPTION": {
+      "rubric_sha256": "0740d4cfd5fe6a4c0544d81431dfabbbd229dbec4050b4a974a323e66e7104b7",
+      "sections": {
+        "PC92-EXCEPTION-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      },
+      "improved_prompt_assertion": "PC92-EXCEPTION-placeholder"
+    }
+  },
+  "judge_reuse": {
+    "side": "round-1-candidate",
+    "case_id": "PC92-EXCEPTION",
+    "run_id": "13bb1590762e43b48420e4e00f8ecd4f",
+    "response_sha256": "06b043bf0a5f1bbbef7c19b49281ba1ea98bc008826265c95397ed453f0df246",
+    "rubric_sha256": "0740d4cfd5fe6a4c0544d81431dfabbbd229dbec4050b4a974a323e66e7104b7",
+    "contract_sha256": "b1848c34886665298e7b0d1b6f176d3c3a18c9a103afa121a17846e60edc2cae",
+    "request": {
+      "path": "artifacts/metadata/step9-7-followup/judge/request.json",
+      "sha256": "f616fd9420e72183fc68229e5bf99b2ab91c6391741c37532d3e3a770818bba4"
+    },
+    "votes": [
+      {
+        "call_id": "012311ed0eddf30db8d84e23c41fe11e22ca8f9691b3b2c05686f660dc8ded6c",
+        "start": {
+          "path": "artifacts/metadata/step9-7-followup/judge/judge-012311ed0eddf30db8d84e23c41fe11e22ca8f9691b3b2c05686f660dc8ded6c-start.json",
+          "sha256": "361e6a59a8b3556a38694c35041f0c0b27767065d1c80a446799de4fedd771d3"
+        },
+        "receipt": {
+          "path": "artifacts/metadata/step9-7-followup/judge/judge-012311ed0eddf30db8d84e23c41fe11e22ca8f9691b3b2c05686f660dc8ded6c-receipt.json",
+          "sha256": "ec41ed9d0c201ddc88151fb5d5d90ce223b14284bb5d8a57803ea91e6a1fb4f6"
+        }
+      },
+      {
+        "call_id": "c5d4e8e7ac3c83b04f3637b947b1323efdf9bcae0ab6b5336ce272c28da03744",
+        "start": {
+          "path": "artifacts/metadata/step9-7-followup/judge/judge-c5d4e8e7ac3c83b04f3637b947b1323efdf9bcae0ab6b5336ce272c28da03744-start.json",
+          "sha256": "2213311a39cc03ff3012ea852360ff105f160a73bfaf85d1bd76a63822296dd3"
+        },
+        "receipt": {
+          "path": "artifacts/metadata/step9-7-followup/judge/judge-c5d4e8e7ac3c83b04f3637b947b1323efdf9bcae0ab6b5336ce272c28da03744-receipt.json",
+          "sha256": "9930dc88df2e2366cba0896a554b023c9f2786da8763a49131a7a806a5fc7b7e"
+        }
+      }
+    ]
+  }
+}

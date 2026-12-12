@@ -135,6 +135,7 @@ class RunnerTests(unittest.TestCase):
         for diagnostic, expected in [
             (b'{"type":"error","message":"401 Unauthorized"}', "authentication_failed"),
             (b'{"type":"turn.failed","error":{"message":"429 Too Many Requests"}}', "usage_limited"),
+            (b'{"type":"turn.failed","error":{"message":"HTTP 429"}}', "usage_limited"),
             (b'{"type":"item.completed","item":{"text":"401 Unauthorized"}}', "unclassified_error"),
             (b'invalid but ambiguous', "unclassified_error"),
         ]:

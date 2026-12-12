@@ -10,11 +10,35 @@ from .historical import EvidenceRef
 from .integrity import UNKNOWN, json_sha256
 
 
+REQUIRED_REFS = ("stdout", "stderr", "events", "response", "telemetry", "profile", "launch_reservation",
+                 "integrity_start", "integrity_before", "integrity_staged", "integrity_pre-launch",
+                 "integrity_process-exit", "integrity_pre-cleanup", "integrity_end")
+
+
+def locations(run_id, batch_id, *, attempt_preflight=False):
+    run_dir = f"metadata/{run_id}"
+    traces = f"traces/{run_id}"
+    refs = {
+        "stdout": f"{traces}/stdout.log", "stderr": f"{traces}/stderr.log",
+        "events": f"{traces}/trace.jsonl", "response": f"responses/{run_id}/response.md",
+        "telemetry": f"{traces}/telemetry.json", "profile": f"{run_dir}/run-profile.json",
+        "evidence_start": f"{run_dir}/evidence-start.json",
+        "launch_reservation": f"{run_dir}/launch-reservation.json",
+        **{f"integrity_{name}": f"{run_dir}/integrity-{name}.json"
+           for name in ("start", "before", "staged", "pre-launch", "process-exit", "pre-cleanup", "end")},
+    }
+    if attempt_preflight:
+        refs["preflight"] = f"{run_dir}/preflight.json"
+    elif batch_id:
+        refs["preflight"] = f"metadata/{batch_id}/preflight.json"
+    return refs
+
+
 def profile(request, run_id, telemetry_enabled):
     settings = {
         "platform": sys.platform, "runtime_engine": "codex-cli",
         "cli_version_required": request.verified_version, "sandbox": request.sandbox_mode,
-        "windows_sandbox": "elevated" if os.name == "nt" else "NOT_APPLICABLE",
+        "windows_sandbox": request.windows_profile if os.name == "nt" else "NOT_APPLICABLE",
         "approval_policy": "never", "isolated_workspace": True, "ephemeral": True,
         "plugins_enabled": False, "hooks_enabled": False, "bundled_skills_enabled": False,
         "user_config_loaded": False, "account_apps_exposure": UNKNOWN, "network_enabled": False,
@@ -38,22 +62,10 @@ def profile(request, run_id, telemetry_enabled):
 def index(request, run_id, *, result, checks, integrity, trace_errors=(), partial_streams=False,
           saved_artifacts=None):
     root = request.artifact_root
-    run_dir = f"metadata/{run_id}"
-    traces = f"traces/{run_id}"
-    locations = {
-        "stdout": f"{traces}/stdout.log", "stderr": f"{traces}/stderr.log",
-        "events": f"{traces}/trace.jsonl", "response": f"responses/{run_id}/response.md",
-        "telemetry": f"{traces}/telemetry.json", "profile": f"{run_dir}/run-profile.json",
-        "evidence_start": f"{run_dir}/evidence-start.json",
-        "launch_reservation": f"{run_dir}/launch-reservation.json",
-        **{f"integrity_{name}": f"{run_dir}/integrity-{name}.json"
-           for name in ("start", "before", "staged", "pre-launch", "process-exit", "pre-cleanup", "end")},
-    }
-    if request.batch_id:
-        locations["preflight"] = f"metadata/{request.batch_id}/preflight.json"
     observed_at = datetime.now(timezone.utc).isoformat()
     refs = {}
-    for kind, path in locations.items():
+    for kind, path in locations(run_id, request.batch_id,
+                                attempt_preflight=request.preflight_path is not None).items():
         partial = ((saved_artifacts is not None and kind in {"stdout", "stderr", "events", "response", "telemetry"}
                     and kind not in saved_artifacts)
                    or (kind in {"stdout", "stderr", "events"} and partial_streams)
@@ -70,10 +82,7 @@ def index(request, run_id, *, result, checks, integrity, trace_errors=(), partia
             "PASS" if ref.collection_status == "present" else
             "INCONCLUSIVE" if ref.collection_status == "partial" else UNKNOWN
         )
-    required = ("stdout", "stderr", "events", "response", "telemetry", "profile", "launch_reservation",
-                "integrity_start", "integrity_before", "integrity_staged", "integrity_pre-launch",
-                "integrity_process-exit", "integrity_pre-cleanup", "integrity_end")
-    states = {refs[key]["collection_status"] for key in required}
+    states = {refs[key]["collection_status"] for key in REQUIRED_REFS}
     collected = "BLOCKED" if "missing" in states else "INCONCLUSIVE" if "partial" in states else "PASS"
     return {
         "schema_version": SCHEMA_VERSION, "run_id": run_id, "batch_id": request.batch_id,

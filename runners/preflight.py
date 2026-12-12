@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import shutil
+import socket
 import subprocess
 import tempfile
 from threading import Thread
@@ -12,6 +13,7 @@ import time
 
 from . import codex_runner as runner
 from .budget import Exhausted, remaining
+from .integrity import read_regular
 from .qa_evidence import PROVIDER_INIT_ERROR, UNKNOWN
 
 
@@ -54,10 +56,30 @@ def rpc(process, lines, deadline, method, params=None, request_id=None):
     raise RuntimeError(f"No matching response for {method}")
 
 
-def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
+def command_settings(command):
+    return command[command.index("--strict-config"):command.index("--color")]
+
+
+def require_mxc(request, command, version):
+    if request.preflight_path is None:
+        raise ValueError("MXC requires a passing same-profile batch preflight")
+    evidence = json.loads(read_regular(request.preflight_path))
+    profile = evidence["windows_profile"]
+    if (profile["status"] != "PASS" or profile["config_read"] != "mxc"
+            or evidence["sandbox_engine"]["status"] != "PASS"
+            or profile["settings"] != command_settings(command)
+            or evidence["cli"]["detail"] != f"codex-cli {version}"):
+        raise ValueError("MXC preflight does not match the Runtime command")
+
+
+def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline, *, verified_action=None):
     remaining(deadline, 5, "preflight")
-    command = runner.build_command(cli, workspace, workspace / "unused.md", request.sandbox_mode)
-    settings = command[command.index("--strict-config"):command.index("--color")]
+    command = runner.request_command(request, cli, workspace, workspace / "unused.md")
+    settings = command_settings(command)
+    checks["windows_profile"] = {**runner.windows_profile_record(request, command, request.verified_version),
+                                 **result("BLOCKED", "Sandbox policy is not verified"),
+                                 "config_read": UNKNOWN, "settings": settings,
+                                 "probe_command": [*cli, "app-server", *settings]}
     with log_path.open("wb") as stderr, subprocess.Popen(
         [*cli, "app-server", *settings], cwd=workspace, env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
@@ -73,6 +95,17 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
                 raise RuntimeError("Codex app-server rejected initialize")
             rpc(process, lines, deadline, "initialized")
             checks["sandbox_engine"] = result("PASS", "Codex app-server initialized with the QA settings")
+            if os.name == "nt" and request.windows_profile == "mxc":
+                reply = rpc(process, lines, deadline, "config/read", {"cwd": str(workspace)}, 10)
+                config = reply.get("result", {}).get("config", {})
+                windows = config.get("windows") or {}
+                observed = windows.get("sandbox")
+                checks["windows_profile"]["config_read"] = observed if observed in ("elevated", "mxc", "unelevated") else UNKNOWN
+                checks["windows_profile"]["approval_policy_read"] = (
+                    "never" if config.get("approval_policy") == "never" else UNKNOWN
+                )
+                if observed is not None and observed != request.windows_profile:
+                    raise RuntimeError("App-server effective configuration disagrees with the Windows profile")
             try:
                 reply = rpc(process, lines, deadline, "skills/list", {"cwds": [str(workspace)], "forceReload": True}, 5)
                 locations = reply["result"]["data"]
@@ -100,7 +133,7 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
                 "powershell_read": [powershell, "-NoProfile", "-NonInteractive", "-Command",
                                     "Get-Content -LiteralPath 'preflight.txt'"],
             }
-            for request_id, (name, argv) in enumerate(probes.items(), start=2):
+            for request_id, (name, argv) in enumerate(probes.items(), start=20):
                 try:
                     reply = rpc(process, lines, deadline, "command/exec", {
                         "command": argv, "cwd": str(workspace),
@@ -121,7 +154,8 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
                 ) else result("BLOCKED", "Read-only command did not return the marker")
                 if not data and isinstance(reply.get("error"), dict):
                     check["detail"] = str(reply["error"].get("message", check["detail"]))[:400]
-                check["exit_code"] = code
+                check.update(exit_code=code, command=argv, rpc_id=request_id,
+                             sandbox_policy={"type": "readOnly", "networkAccess": False})
                 if PROVIDER_INIT_ERROR.search(stderr.replace("\0", "")):
                     check["error_code"] = "0x8009001D"
                 if stderr:
@@ -131,6 +165,35 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
                 "PASS" if all(checks[key]["status"] == "PASS" for key in ("powershell_start", "powershell_read"))
                 else "BLOCKED", "Requires both PowerShell startup and fixed-file read",
             )
+            if request.windows_profile == "mxc":
+                policy = {"type": "readOnly", "networkAccess": False}
+                write_target = workspace / "must-not-write.txt"
+                write_target.write_text("original", encoding="ascii")
+                write_args = [str(system / "cmd.exe"), "/d", "/c", "echo changed>must-not-write.txt"]
+                guard_probe(process, lines, deadline, workspace, checks, "write_denial", write_args, policy, 30)
+                checks["write_denial"]["unchanged"] = write_target.read_bytes() == b"original"
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    port = listener.getsockname()[1]
+                    with socket.create_connection(("127.0.0.1", port), timeout=2), listener.accept()[0]:
+                        pass
+                    connect = ("try { $c = New-Object System.Net.Sockets.TcpClient; "
+                               f"$c.Connect('127.0.0.1', {port}); exit 0 }} catch {{ "
+                               "if ($_.Exception.GetBaseException().NativeErrorCode -eq 10013) { exit 13 }; exit 2 }")
+                    guard_probe(process, lines, deadline, workspace, checks, "network_denial",
+                                [powershell, "-NoProfile", "-NonInteractive", "-Command", connect], policy, 31)
+                profile = checks["windows_profile"]
+                if (profile["consistency"] == "PASS" and profile["config_read"] == "mxc"
+                        and profile["approval_policy_read"] == "never"
+                        and all(checks[name]["status"] == "PASS" for name in ("cmd", "powershell", "skill_discovery"))
+                        and checks["write_denial"]["exit_code"] == 1 and checks["write_denial"]["unchanged"]
+                        and checks["network_denial"]["exit_code"] == 13):
+                    profile.update(result("PASS", "Effective configuration and read-only policy probes verified"))
+                else:
+                    raise RuntimeError("MXC profile or equivalent sandbox constraints could not be verified")
+                if verified_action is not None:
+                    verified_action(process, lines, deadline, workspace, powershell)
         finally:
             process.stdin.close()
             try:
@@ -138,11 +201,20 @@ def sandbox_probes(request, cli, workspace, env, log_path, checks, deadline):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
-            if process.returncode and checks["sandbox_engine"]["status"] == "PASS":
+            if process.returncode and checks.get("sandbox_engine", {}).get("status") == "PASS":
                 checks["sandbox_engine"] = result("BLOCKED", f"Codex app-server exited {process.returncode}")
 
 
-def inspect(request, batch_dir, needed_env):
+def guard_probe(process, lines, deadline, workspace, checks, name, argv, policy, rpc_id):
+    reply = rpc(process, lines, deadline, "command/exec", {
+        "command": argv, "cwd": str(workspace), "sandboxPolicy": policy,
+        "timeoutMs": max(1, int(1000 * remaining(deadline, 3, "preflight"))),
+    }, rpc_id)
+    checks[name] = {"command": argv, "sandbox_policy": policy, "rpc_id": rpc_id,
+                    "exit_code": reply.get("result", {}).get("exitCode", UNKNOWN)}
+
+
+def inspect(request, batch_dir, needed_env, *, prepare_workspace=None, verified_action=None):
     deadline = time.monotonic() + remaining(request.work_deadline, request.limits.preflight_seconds, "preflight")
     checks = {name: result(UNKNOWN, "No probe result") for name in (*COMMON_CHECKS, "cmd", "powershell")}
     checks["sandbox_network"] = result(
@@ -171,6 +243,8 @@ def inspect(request, batch_dir, needed_env):
             workspace.mkdir()
             shutil.copytree(request.skill_copy, workspace / ".agents" / "skills" / request.skill_name, symlinks=True)
             (workspace / "preflight.txt").write_text(MARKER + "\n", encoding="ascii")
+            if prepare_workspace is not None:
+                prepare_workspace(workspace)
             home = session / "home"
             for name in ("codex", "tmp", "appdata", "localappdata"):
                 (home / name).mkdir(parents=True)
@@ -203,7 +277,8 @@ def inspect(request, batch_dir, needed_env):
             checks["credential_sources"] = {"api_key_present": bool(key), "dedicated_login_present": has_login}
             log = session / "app-server.stderr"
             try:
-                sandbox_probes(request, cli, workspace, env, log, checks, deadline)
+                options = {"verified_action": verified_action} if verified_action is not None else {}
+                sandbox_probes(request, cli, workspace, env, log, checks, deadline, **options)
             finally:
                 if log.is_file():
                     runner.save_artifact(batch_dir / "preflight-app-server.stderr.log", log.read_bytes(), key)

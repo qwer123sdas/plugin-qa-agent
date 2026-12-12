@@ -1,0 +1,84 @@
+{
+  "version": 3,
+  "base_contract": {
+    "path": "docs/step9-8-regression-contract.json",
+    "sha256": "124fdf0330da6ff65b77e8d88439fb44dd186ea937c594acecefdeaf753b00b9"
+  },
+  "judge_guidance": {
+    "path": "docs/step9-10-judge-guidance.md",
+    "sha256": "fc8150c684cec09afd0fc613526877a6f24a937bdda2483d53093537fafba05b"
+  },
+  "additional_guidance_requirements": ["format"],
+  "section_checks": {
+    "PC-RUNTIME-001": {
+      "rubric_sha256": "2cc1a059dadef2c1d1e2a2792532dd608be2d84ce7a09746ff057b71b255603e",
+      "sections": {
+        "PC-RUNTIME-001-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      }
+    },
+    "PC-RUNTIME-003": {
+      "rubric_sha256": "2ca4396d841ae8df78296be238266ff9715731f75be3b597d6122ca458c57cd7",
+      "sections": {
+        "PC-RUNTIME-003-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      }
+    },
+    "PC-SMOKE-001": {
+      "rubric_sha256": "c4c5540fa5120af06058e055d474feac0fc1dcfe61d1226ece0ab9fd77ddc812",
+      "sections": {
+        "PC-SMOKE-001-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      }
+    },
+    "PC92-NORMAL": {
+      "rubric_sha256": "f17610ecfe48646a7684de22ba762e52855bf3e6310a3756be07fb5cf525b9d7",
+      "sections": {
+        "PC92-NORMAL-format": [
+          "프롬프트 평가",
+          "개선된 프롬프트",
+          "기대 효과"
+        ]
+      }
+    },
+    "PC92-BOUNDARY": {
+      "rubric_sha256": "c4e18798f307bba58f640395e26f1726fdb4e2d1d8d685a1512566ff8253a735",
+      "sections": {
+        "PC92-BOUNDARY-format": [
+          "Prompt Evaluation",
+          "Improved Prompt",
+          "Expected Benefits"
+        ]
+      }
+    },
+    "PC92-CONFLICT": {
+      "rubric_sha256": "fbb20efebe3cb0b4d2063bd3937268175d199b1da391e07ea6bcafd46421d55c",
+      "sections": {
+        "PC92-CONFLICT-format": [
+          "Prompt Evaluation",
+          "Improved Prompt",
+          "Expected Benefits"
+        ]
+      }
+    },
+    "PC92-FORMAT": {
+      "rubric_sha256": "2700694f166289b25539a4dc0b6896951a43cf187e9cecf747431b3ce40b5d53",
+      "sections": {
+        "PC92-FORMAT-format": [
+          "Prompt Evaluation",
+          "Improved Prompt",
+          "Expected Benefits"
+        ]
+      }
+    }
+  }
+}

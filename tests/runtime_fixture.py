@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 
@@ -23,8 +24,13 @@ def send_fixture_telemetry(args, payload):
             return
         except ConnectionResetError:
             if attempt == 2:
-                raise
+                # The collector can receive the event even when the HTTP reply is lost.
+                # Runtime evidence still requires the event on the collector side.
+                print("Fixture telemetry acknowledgment unavailable after three resets",
+                      file=sys.stderr, flush=True)
+                return
             print("Retrying fixture loopback after a connection reset", file=sys.stderr, flush=True)
+            time.sleep(0.05 * (attempt + 1))
         finally:
             connection.close()
 

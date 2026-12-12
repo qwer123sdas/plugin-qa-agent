@@ -182,6 +182,8 @@ def runtime_digest(request):
               "required_tools", "optional_tools", "required_platform", "network_required", "required_env",
               "max_attempts", "retry_on", "skip_reason")
     values = {key: getattr(request, key) for key in fields}
+    if request.windows_profile != "elevated":
+        values["windows_profile"] = request.windows_profile
     if request.limits != Limits():
         values["budget"] = asdict(request.limits)
     return json_sha256(values)
@@ -191,7 +193,15 @@ def expected_digest(request, expected):
     checks = {key: tuple(expected.get(key, ())) for key in ("response_contains", "response_excludes")}
     checks.update(response_sections=tuple(expected.get("response_sections", ())),
                   forbidden_tools=tuple(expected.get("forbidden_tools", ())))
+    rule_case = request.rule_case
     if (any(getattr(request, key) != value for key, value in checks.items())
+            or ("rules" in expected) != (rule_case is not None)
+            or rule_case is not None and (
+                rule_case["test_id"] != request.test_id
+                or tuple(rule_case.get("required_tools", ())) != request.required_tools
+                or request.prompt != f"${request.skill_name}\n\n{rule_case['input']}"
+                or json_sha256(rule_case["expected"]) != json_sha256(expected)
+            )
             or json_sha256(request.response_schema) != json_sha256(expected.get("response_schema"))):
         raise ContractError("EXPECTATIONS_CHANGED", request.test_id)
     return json_sha256(expected)

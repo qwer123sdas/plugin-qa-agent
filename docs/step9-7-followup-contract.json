@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "parent_frozen_plan_sha256": "82ffc4dd59f679d5b5d1a522319c16ff14b898f34acab2e0513564230df2aed8",
+  "powershell": {
+    "related_case": "PC-RUNTIME-002",
+    "case_id": "WINDOWS-MXC-POWERSHELL-READ",
+    "actor": "qa_runner/codex_app_server",
+    "sandbox": "readOnly",
+    "network_access": false,
+    "fixture": "powershell-case.txt",
+    "required_exit_code": 0,
+    "required_stdout": "exact run-specific fixture contents"
+  },
+  "semantic": {
+    "case_id": "PC92-EXCEPTION",
+    "structure_assertion": "PC92-EXCEPTION-format",
+    "localized_section_labels": ["프롬프트 평가", "개선된 프롬프트", "기대 효과"],
+    "judge_votes": 2
+  }
+}

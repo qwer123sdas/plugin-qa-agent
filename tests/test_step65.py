@@ -63,6 +63,8 @@ def fixture(mode, args):
     emit({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
     emit({"type": "turn.completed"})
     Path(args[args.index("--output-last-message") + 1]).write_text(answer, encoding="utf-8")
+    if mode == "alter-workspace":
+        Path("observed-workspace-change.txt").write_text("fixture", encoding="utf-8")
     if mode == "corrupt":
         print('{"type":"item.completed","item":{"type":"agent_message","text":true}}', flush=True)
         print('{"type":', end="", flush=True)
@@ -77,6 +79,8 @@ import run_qa
 from runners import batch, codex_runner as runner
 from runners.budget import Limits
 from runners.contracts import ContractError, expected_digest
+from runners.integrity import json_sha256, sha256
+from runners.rule_evaluation import evaluate_run
 
 
 class Step65Tests(unittest.TestCase):
@@ -250,3 +254,101 @@ class Step65Tests(unittest.TestCase):
         expected["response_schema"] = {"type": "object", "$ref": "unsupported"}
         with self.assertRaisesRegex(ValueError, "Unsupported response_schema keywords"):
             run_qa.load_cases(path, json.dumps(row).encode())
+
+    def rule_request(self, **rules):
+        case, = run_qa.load_cases(self.base.prepared_inputs.dataset_path)
+        case["expected"]["rules"] = [
+            {"rule_id": f"check-{kind}", "kind": kind, "expected": expected}
+            for kind, expected in rules.items()
+        ]
+        run_qa.validate_case(case)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qa-rule-case-")))
+        dataset = scratch / "cases.jsonl"
+        raw = (json.dumps(case) + "\n").encode()
+        dataset.write_bytes(raw)
+        prepared = replace(self.base.prepared_inputs, expected_sha256=json_sha256(case["expected"]),
+                           dataset_path=dataset, dataset_sha256=sha256(raw))
+        return replace(self.base, rule_case=case, prepared_inputs=prepared, response_contains=())
+
+    def test_rules_report_uses_observed_response_and_is_repeatable(self):
+        request = self.rule_request(response_sections=["First", "Second"], response_contains="## Second",
+                                    response_excludes="Forbidden", required_evidence="preflight")
+        attempt = self.first(self.execute("sections", request))
+        report = attempt["rule_evaluation"]
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertTrue(all(item["status"] == "PASS" for item in report["rule_results"]))
+        self.assertTrue(all({"rule_id", "status", "expected", "actual", "reason", "evidence_refs"} <= item.keys()
+                            and item["evidence_refs"] for item in report["rule_results"]))
+        root = Path(attempt["artifact_paths"]["metadata"]).parents[2]
+        self.assertEqual(report, evaluate_run(root, attempt["run_id"], request.target_id, request.rule_case))
+
+    def test_rule_failures_classify_plugin_violations(self):
+        request = self.rule_request(response_sections=["First", "Second"], response_excludes="First",
+                                    required_tool="nonexistent-tool")
+        report = self.execute("section-failure", request)
+        attempt = self.first(report)
+        self.assertEqual((attempt["verdict"], attempt["plugin_function"], report["plugin_function_failures"]),
+                         ("FAIL", "FAIL", 1))
+        failed = {item["rule_id"]: item["category"] for item in attempt["rule_evaluation"]["rule_results"]
+                  if item["status"] == "FAIL"}
+        self.assertEqual(failed, {f"check-{kind}": "PLUGIN_INSTRUCTION" for kind in
+                                  ("response_sections", "response_excludes", "required_tool")})
+
+    def test_rule_json_format_passes_while_boolean_is_rejected_by_integer_schema(self):
+        request = self.rule_request(response_format="json", response_schema={
+            "type": "object", "properties": {"items": {"type": "array", "items": {"type": "integer"}}},
+            "required": ["items"], "additionalProperties": False,
+        })
+        attempt = self.first(self.execute("schema-failure", request))
+        statuses = {item["rule_id"]: item["status"] for item in attempt["rule_evaluation"]["rule_results"]}
+        self.assertEqual((statuses["check-response_format"], statuses["check-response_schema"]), ("PASS", "FAIL"))
+        self.assertEqual(self.first(self.execute("schema", request))["verdict"], "PASS")
+
+    def test_rule_missing_and_changed_artifacts_are_not_plugin_failures(self):
+        request = self.rule_request(response_format="single_line", response_contains="Controlled")
+        attempt = self.first(self.execute("pass", request))
+        response = Path(attempt["artifact_paths"]["response"])
+        archived = response.with_suffix(".saved")
+        response.rename(archived)
+        root = Path(attempt["artifact_paths"]["metadata"]).parents[2]
+        replay = evaluate_run(root, attempt["run_id"], request.target_id, request.rule_case)
+        self.assertEqual((replay["verdict"], replay["error_categories"], replay["plugin_function"]),
+                         ("INCONCLUSIVE", ["EVIDENCE_MISSING"], "NOT_OBSERVABLE"))
+        archived.rename(response)
+        response.write_bytes(response.read_bytes() + b"changed")
+        replay = evaluate_run(root, attempt["run_id"], request.target_id, request.rule_case)
+        self.assertEqual((replay["verdict"], replay["plugin_function"]), ("ERROR", "NOT_OBSERVABLE"))
+        self.assertIn("EVIDENCE_INVALID", replay["error_categories"])
+
+    def test_rule_auth_is_blocked_and_preserves_evidence_gaps(self):
+        request = self.rule_request(response_contains="Controlled")
+        attempt = self.first(self.execute("auth", request))
+        rules = attempt["rule_evaluation"]
+        self.assertEqual((rules["verdict"], rules["plugin_function"]), ("BLOCKED", "NOT_OBSERVABLE"))
+        self.assertEqual(rules["rule_results"][0]["category"], "AUTH")
+        self.assertIn("EVIDENCE_MISSING", rules["error_categories"])
+
+    def test_rule_workspace_integrity_matches_run_integrity(self):
+        request = self.rule_request(response_contains="Controlled")
+        attempt = self.first(self.execute("alter-workspace", request))
+        report = attempt["rule_evaluation"]
+        results = {item["rule_id"]: item for item in report["rule_results"]}
+        self.assertEqual((report["verdict"], report["plugin_function"]), ("ERROR", "NOT_OBSERVABLE"))
+        self.assertEqual(results["original-integrity"]["status"], "PASS")
+        self.assertEqual((results["execution-integrity"]["status"], results["execution-integrity"]["category"]),
+                         ("FAIL", "INTEGRITY"))
+
+    def test_rule_ids_and_preserved_case_binding(self):
+        request = self.rule_request(response_contains="Controlled")
+        expected = request.rule_case["expected"]
+        expected_digest(request, expected)
+        duplicate = {**expected, "rules": expected["rules"] * 2}
+        with self.assertRaisesRegex(ContractError, "DUPLICATE_ID"):
+            run_qa.validate_case({**request.rule_case, "expected": duplicate})
+        attempt = self.first(self.execute("pass", request))
+        root = Path(attempt["artifact_paths"]["metadata"]).parents[2]
+        changed = {**request.rule_case, "expected": {**expected, "rules": [
+            {"rule_id": "replacement", "kind": "response_contains", "expected": "different"}
+        ]}}
+        with self.assertRaisesRegex(ContractError, "CASE_MISMATCH"):
+            evaluate_run(root, attempt["run_id"], request.target_id, changed)

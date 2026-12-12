@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 import tomllib
 import uuid
@@ -23,7 +24,7 @@ import uuid
 from . import attempt_evidence, qa_evidence, telemetry
 from .budget import Exhausted, Limits, remaining
 from .contracts import ContractError, PlanRef, strict_json, verify_request
-from .integrity import PreparedInputs, RunIntegrity, file_manifest, read_regular, verdict as integrity_verdict
+from .integrity import PreparedInputs, RunIntegrity, file_manifest, json_sha256, read_regular, verdict as integrity_verdict
 from .recovery import LaunchBlocked, launch_gate
 
 
@@ -68,6 +69,10 @@ class RunRequest:
     forbidden_tools: tuple[str, ...] = ()
     limits: Limits = Limits()
     work_deadline: float | None = None
+    rule_case: dict | None = None
+    reserved_run_id: str | None = None
+    preflight_path: Path | None = None
+    windows_profile: str = "elevated"
 
 
 @dataclass(frozen=True)
@@ -145,10 +150,10 @@ def windows_codex_home(project_root: Path, *, provision: bool = False, allow_log
         raise ValueError(f"Unexpected entry in the Windows QA Codex home: {name}")
     config = path / "config.toml"
     if os.path.lexists(config):
-        if config.is_symlink() or tomllib.loads(config.read_text(encoding="utf-8")) != {
-            "windows": {"sandbox": "elevated"},
-        }:
-            raise ValueError("The Windows QA Codex home permits only the elevated sandbox configuration")
+        if config.is_symlink() or tomllib.loads(config.read_text(encoding="utf-8")) not in (
+            {"windows": {"sandbox": profile}} for profile in ("elevated", "mxc")
+        ):
+            raise ValueError("Unexpected configuration in the dedicated Windows QA Codex home")
     if not provision and not (path / ".sandbox/setup_marker.json").is_file():
         raise ValueError("Provision the Windows QA Codex home with the STEP 3 verifier")
     return path
@@ -196,11 +201,17 @@ def windows_has_user_skills() -> bool:
         return False
 
 
-def build_command(executable: list[str], workspace: Path, answer: Path, sandbox_mode: str) -> list[str]:
+def build_command(executable: list[str], workspace: Path, answer: Path, sandbox_mode: str,
+                  windows_profile: str = "elevated") -> list[str]:
     if sandbox_mode != "read-only":
         raise ValueError("Only read-only sandboxing is supported")
     # The read-only policy alone does not select a Windows sandbox backend.
-    windows_sandbox = ["-c", 'windows.sandbox="elevated"'] if os.name == "nt" else []
+    if windows_profile not in ("elevated", "mxc") or (windows_profile == "mxc" and os.name != "nt"):
+        raise ValueError("Unsupported Windows execution profile")
+    windows_sandbox = ["-c", f'windows.sandbox="{windows_profile}"'] if os.name == "nt" else []
+    if windows_profile == "mxc":
+        systemroot = json.dumps(os.environ["SYSTEMROOT"])
+        windows_sandbox += ["--disable", "apps", "-c", f"shell_environment_policy.set={{SYSTEMROOT={systemroot}}}"]
     return [
         *executable, "exec", "--cd", str(workspace), "--skip-git-repo-check",
         "--sandbox", sandbox_mode, "--ephemeral", "--ignore-user-config", "--ignore-rules",
@@ -212,6 +223,30 @@ def build_command(executable: list[str], workspace: Path, answer: Path, sandbox_
         "--color", "never", "--json",
         "--output-last-message", str(answer), "-",
     ]
+
+
+def request_command(request, executable, workspace, answer):
+    # Preserve the legacy default command entry point.
+    extra = () if request.windows_profile == "elevated" else (request.windows_profile,)
+    return build_command(executable, workspace, answer, request.sandbox_mode, *extra)
+
+
+def windows_profile_record(request, command, version, *, preflight=None):
+    if os.name != "nt":
+        return {"requested": "NOT_APPLICABLE", "cli_argument": "NOT_APPLICABLE",
+                "applied": "NOT_APPLICABLE", "consistency": "NOT_APPLICABLE"}
+    options = [value.split("=", 1)[1] for flag, value in zip(command or [], (command or [])[1:])
+               if flag in ("-c", "--config") and value.startswith("windows.sandbox=")]
+    expected = json.dumps(request.windows_profile)
+    flags = list(zip(command or [], (command or [])[1:]))
+    passed = (options == [expected] and [value for flag, value in flags if flag == "--sandbox"] == ["read-only"]
+              and not {"--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto"} & set(command or []))
+    return {"requested": request.windows_profile,
+            "cli_argument": options[0].strip('"') if len(options) == 1 else "NOT_OBSERVABLE",
+            "applied": "NOT_OBSERVABLE", "basis": "argv" if options else "NOT_OBSERVABLE",
+            "consistency": "PASS" if passed else "FAIL" if command else "NOT_OBSERVABLE",
+            "sandbox_mode": request.sandbox_mode, "cli_version": version or "NOT_OBSERVABLE",
+            "preflight": preflight}
 
 
 SECRET_PATTERNS = (
@@ -270,14 +305,14 @@ def execution_status(exit_code: int, events: list[tuple[bytes, dict]], stderr: b
         diagnostics, re.IGNORECASE,
     )
     limit = re.search(
-        r"\b(?:429 Too Many Requests|status(?: code)?\s*:?\s*429|rate_limit_exceeded|"
-        r"insufficient_quota|usage_limit_reached|usage limit (?:reached|exceeded)|"
+        r"\b(?:HTTP\s+429|429 Too Many Requests|status(?: code)?\s*:?\s*429|rate_limit_exceeded|"
+        r"insufficient_quota|quota exceeded|usage_limit_reached|usage limit (?:reached|exceeded)|"
         r"you(?:'|’|\\u2019)ve hit your usage limit)\b",
         diagnostics, re.IGNORECASE,
     )
     auth = bool(auth or 401 in http)
     limit = bool(limit or 429 in http)
-    hard_quota = bool(re.search(r"\b(?:insufficient_quota|usage_limit_reached|usage limit (?:reached|exceeded))\b",
+    hard_quota = bool(re.search(r"\b(?:insufficient_quota|quota exceeded|usage_limit_reached|usage limit (?:reached|exceeded))\b",
                                 diagnostics, re.IGNORECASE))
     if auth and not limit:
         return "authentication_failed"
@@ -474,7 +509,7 @@ def save_artifact(path: Path, data: bytes, api_key: str | None) -> str:
     return str(path)
 
 
-def publish_run_json(path: Path, value: dict, api_key: str | None) -> str:
+def publish_run_json(path: Path, value: dict, api_key: str | None, *, unique_pending: bool = False) -> str:
     """Publish a complete record in the exclusively owned run directory."""
     def clean(item):
         if isinstance(item, str):
@@ -486,7 +521,7 @@ def publish_run_json(path: Path, value: dict, api_key: str | None) -> str:
         return item
 
     data = (json.dumps(clean(value), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    pending = path.with_suffix(".json.pending")
+    pending = path.with_name(f".{uuid.uuid4().hex[:12]}.pending") if unique_pending else path.with_suffix(".json.pending")
     with pending.open("xb") as file:
         file.write(data)
         file.flush()
@@ -495,11 +530,54 @@ def publish_run_json(path: Path, value: dict, api_key: str | None) -> str:
     return str(path)
 
 
+@contextmanager
+def preserve_live_streams(trace_dir, streams, api_key):
+    """Checkpoint complete lines while the scheduled child is still running."""
+    stop = Event()
+
+    def capture():
+        previous = {}
+        while True:
+            for path in streams:
+                try:
+                    with path.open("rb") as stream:
+                        data = stream.read(128 * 1024)
+                    data = data[:data.rfind(b"\n") + 1]
+                    if not data or data == previous.get(path):
+                        continue
+                    target = trace_dir / f"partial-{path.name}"
+                    pending = target.with_suffix(".pending")
+                    safe = redact(data, api_key)
+                    with pending.open("wb") as stream:
+                        stream.write(safe)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(pending, target)
+                    previous[path] = data
+                except OSError:
+                    continue
+            if stop.is_set():
+                return
+            stop.wait(0.2)
+
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    observer = Thread(target=capture, daemon=True)
+    observer.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        observer.join(timeout=1)
+
+
 def run(request: RunRequest) -> RunResult:
-    run_id = uuid.uuid4().hex
+    run_id = request.reserved_run_id or uuid.uuid4().hex
     metadata_dir = request.artifact_root / "metadata" / run_id
     metadata_dir.mkdir(parents=True, exist_ok=False)
     metadata_path = metadata_dir / "run_metadata.json"
+    if request.preflight_path is not None:
+        save_artifact(metadata_dir / "preflight.json", read_regular(request.preflight_path),
+                      os.environ.get("CODEX_API_KEY"))
     artifacts = {"metadata": str(metadata_path)}
     started = datetime.now(timezone.utc)
     start_clock = time.monotonic()
@@ -582,7 +660,7 @@ def run(request: RunRequest) -> RunResult:
                 match = re.fullmatch(rb"codex-cli ([0-9A-Za-z.+-]+)\s*", probe.stdout)
                 version = match[1].decode("ascii") if match else None
                 answer = session / "response.md"
-                command = build_command(executable, workspace, answer, request.sandbox_mode)
+                command = request_command(request, executable, workspace, answer)
                 if probe.returncode != 0 or version != request.verified_version:
                     status = "unsupported_cli_version"
                     error = f"Codex version probe exited {probe.returncode} or did not match the verified version"
@@ -616,6 +694,20 @@ def run(request: RunRequest) -> RunResult:
                     try:
                         with capture as (flags, telemetry_rows):
                             command[-1:-1] = flags
+                            profile_record = windows_profile_record(request, command, version)
+                            if profile_record["consistency"] == "FAIL" and (
+                                request.windows_profile == "mxc" or "--strict-config" in command
+                            ):
+                                status = "isolation_unavailable"
+                                raise ValueError("Windows profile and CLI command disagree")
+                            if request.windows_profile == "mxc":
+                                from .preflight import require_mxc
+                                try:
+                                    require_mxc(replace(request, preflight_path=metadata_dir / "preflight.json")
+                                                if request.preflight_path else request, command, version)
+                                except (OSError, ValueError, KeyError, TypeError):
+                                    status = "isolation_unavailable"
+                                    raise
                             persisted = integrity.before_launch(workspace)
                             verify_request(request)
                             check = integrity_verdict([integrity.pre_launch, *integrity.pre_launch_project.values()])
@@ -637,8 +729,11 @@ def run(request: RunRequest) -> RunResult:
                                 publish_run_json(metadata_dir / "launch-reservation.json", {"run_id": run_id}, api_key)
                                 launch_attempted = True
                                 try:
-                                    exit_code, cleanup = launch(command, workspace, env, request.prompt,
-                                                                stdout, stderr, model_timeout)
+                                    streams = (preserve_live_streams(trace_dir, (stdout, stderr), api_key)
+                                               if request.reserved_run_id else nullcontext())
+                                    with streams:
+                                        exit_code, cleanup = launch(command, workspace, env, request.prompt,
+                                                                    stdout, stderr, model_timeout)
                                     process_started = True
                                 except LaunchNotStarted:
                                     process_started = False
@@ -761,6 +856,9 @@ def run(request: RunRequest) -> RunResult:
             evaluation.setdefault("reason", error)
         checks = evaluation.get("checks", {})
         checks["skill_discovery"] = request.skill_discovery
+        execution_profile = windows_profile_record(
+            request, command, version, preflight=str(metadata_dir / "preflight.json") if request.preflight_path else None
+        )
         index = attempt_evidence.index(
             request, run_id,
             result={"execution_status": status, "exit_code": exit_code,
@@ -769,7 +867,8 @@ def run(request: RunRequest) -> RunResult:
                     "qa_verdict": evaluation["verdict"], "plugin_function": evaluation["plugin_function"],
                     "error_categories": evaluation["error_categories"],
                     "observed_cli_version": version or "NOT_OBSERVABLE", "observed_model": observed_model,
-                    "auth_mode": auth_mode},
+                    "auth_mode": auth_mode, "command_sha256": json_sha256(command),
+                    "windows_execution_profile": execution_profile},
             checks={**checks, "skill_staging": integrity.pre_launch["status"]},
             integrity=evaluation["integrity"], trace_errors=trace_errors,
             partial_streams=status == "interrupted" or process_status == "timeout" or termination_confirmed is False,
@@ -812,6 +911,8 @@ def run(request: RunRequest) -> RunResult:
             "execution_status": status, "process_status": process_status, "termination": cleanup, "error": error,
             "termination_confirmed": termination_confirmed, "evidence_collection": index["collection_status"],
             "process_started": process_started,
+            "turn_completed": any(event["type"] == "turn.completed" and qa_evidence.event_schema_valid(event)
+                                  for _, event in events),
             "first_run_id": index["first_run_id"], "previous_run_id": request.previous_run_id,
             "runtime_cleanup": runtime_cleanup,
             "runtime_cleanup_error": runtime_cleanup_error,
@@ -819,6 +920,7 @@ def run(request: RunRequest) -> RunResult:
             "os_version": (list(sys.getwindowsversion().platform_version)
                            if os.name == "nt" else os.uname().release),
             "sandbox_mode_requested": request.sandbox_mode, "skill_loading": skill_loading,
+            "windows_execution_profile": execution_profile,
             "qa_evaluation": evaluation, "runtime_qa": runtime_qa,
             "budget": {"model_timeout_seconds": model_timeout, "exhausted_stage": budget_stage},
             "cost": qa_evidence.UNKNOWN,

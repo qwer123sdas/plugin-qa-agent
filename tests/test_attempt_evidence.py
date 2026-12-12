@@ -1,6 +1,7 @@
 """Run STEP 6.4 through subprocess, filesystem and loopback fixtures only."""
 
 from dataclasses import replace
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,12 @@ def cli_fixture(mode, args):
         ]}]}]}
         send_fixture_telemetry(args, payload)
     print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": RESPONSE}}))
-    print(json.dumps({"type": "turn.completed"}))
+    completed = {"type": "turn.completed"}
+    if mode in ("metered", "metered-wait"):
+        completed["usage"] = {"input_tokens": 7, "cached_input_tokens": 2, "output_tokens": 3}
+    print(json.dumps(completed), flush=True)
+    if mode == "metered-wait":
+        time.sleep(12)
     Path(args[args.index("--output-last-message") + 1]).write_text(RESPONSE, encoding="utf-8")
     if mode == "partial":
         sys.stdout.write('{"type":')
@@ -53,8 +59,29 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--fixture"]:
 
 
 import run_qa
+from fixture_failure_evidence import preserve_failure
 from runners import batch, codex_runner as runner
 from runners.historical import EvidenceRef
+from runners.telemetry import collect
+
+
+class FixtureTelemetryTests(unittest.TestCase):
+    def test_lost_acknowledgments_do_not_discard_observed_metrics(self):
+        class LostAcknowledgment(HTTPConnection):
+            def getresponse(self):
+                with super().getresponse() as response:
+                    response.read()
+                raise ConnectionResetError("Controlled loss of the HTTP acknowledgment")
+
+        payload = {"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+            {"name": "codex.skill.injected", "sum": {"dataPoints": [{"asInt": "1", "attributes": [
+                {"key": "skill", "value": {"stringValue": "fixture"}},
+            ]}]}},
+        ]}]}]}
+        with collect() as (flags, rows), patch("runtime_fixture.HTTPConnection", LostAcknowledgment):
+            send_fixture_telemetry(flags, payload)
+        self.assertEqual([(row["name"], row["skill"]) for row in rows],
+                         [("codex.skill.injected", "fixture")] * 3)
 
 
 class AttemptEvidenceTests(unittest.TestCase):
@@ -243,6 +270,25 @@ class AttemptEvidenceTests(unittest.TestCase):
         self.assertEqual(index["refs"]["integrity_process-exit"]["collection_status"], "present")
 
     def test_hard_stop_keeps_pending_attempt_and_blocks_a_new_batch(self):
+        with preserve_failure(run_qa.ROOT / "artifacts/metadata/local-test-failures", self.id(),
+                              self.request.artifact_root.parent):
+            scratch = tempfile.TemporaryDirectory(prefix="qa-step64-stop-")
+            try:
+                self.check_hard_stop(scratch.name)
+            finally:
+                # Windows may signal process exit before all inherited file handles
+                # become deletable. Keep genuine cleanup failures visible.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        scratch.cleanup()
+                        break
+                    except PermissionError as error:
+                        if getattr(error, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+
+    def check_hard_stop(self, scratch):
         script = """
 from dataclasses import replace
 from pathlib import Path
@@ -261,7 +307,6 @@ with (patch.object(runner, "windows_has_user_skills", return_value=False),
                    return_value=[sys.executable, fixture, "--fixture", "hard-wait"])):
     runner.run(request)
 """
-        scratch = self.enterContext(tempfile.TemporaryDirectory(prefix="qa-step64-stop-"))
         root = self.request.artifact_root
         workspace = None
         with subprocess.Popen([sys.executable, "-B", "-c", script, str(root),
