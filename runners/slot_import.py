@@ -23,6 +23,35 @@ def reference(root, value, kind, suffix):
     return strict_json(ref.resolve(root))
 
 
+def judge_receipt(root, directory, slot, attempts, model, request_hash):
+    """Reuse an independent provider response only for an identical Judge request."""
+    for attempt in attempts:
+        receipt_path = directory / f"judge-{attempt}-receipt.json"
+        start_path = directory / f"judge-{attempt}-start.json"
+        if not receipt_path.is_file():
+            need(not start_path.exists(), "ARCHIVED_JUDGE_OUTCOME_UNCONFIRMED")
+            return None
+        ref, raw = EvidenceRef.capture(root, attempt, "judge-receipt", receipt_path.relative_to(root).as_posix())
+        receipt = strict_json(raw)
+        start = strict_json(read_regular(start_path))
+        need(start["kind"] == "judge" and start["run_id"] == attempt
+             and start["slot_id"] == receipt["slot_id"] == slot
+             and start["input_sha256"] == receipt["input_sha256"], "ARCHIVED_JUDGE_RECEIPT_MISMATCH")
+        if receipt["input_sha256"] != request_hash:
+            return None
+        if receipt["request_state"] == "unknown" or receipt["worker_terminated"] is not True:
+            raise ValueError("ARCHIVED_JUDGE_OUTCOME_UNCONFIRMED")
+        if receipt["request_state"] == "rejected" and receipt["value"].get("http_status") == 429:
+            continue
+        if receipt["request_state"] != "processed" or "output" not in receipt["value"]:
+            return None
+        output = JudgeOutput(**receipt["value"]["output"])
+        need(output.model == model and output.usage == receipt["usage"]
+             and not semantic.secret_present(output.payload), "ARCHIVED_JUDGE_OUTPUT_MISMATCH")
+        return output, asdict(ref)
+    return None
+
+
 class PreservedSide:
     def __init__(self, root, pair, number, side, plan, model):
         self.root = Path(root)

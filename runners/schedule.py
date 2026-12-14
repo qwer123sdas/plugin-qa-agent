@@ -21,6 +21,15 @@ from .judge_adapter import JudgeError, JudgeOutput, OPENAI_SETTINGS
 from .recovery import LaunchBlocked, execution_lock, launch_gate
 
 
+MAX_JUDGE_ATTEMPTS = 10
+
+
+def judge_attempt_ids(slot):
+    yield slot
+    for number in range(2, MAX_JUDGE_ATTEMPTS + 1):
+        yield json_sha256([slot, number])
+
+
 def location(root, target, name):
     identifier(target)
     identifier(name)
@@ -117,10 +126,9 @@ def judge_attempt(journal, slot, input_hash, retry_limit, retry_rejected, *, iso
     if replacement:
         retry_limit = 2
     previous = None
-    for number in range(1, 11):
+    for number, attempt in enumerate(judge_attempt_ids(slot), 1):
         if number == 1 and replacement:
             continue
-        attempt = slot if number == 1 else json_sha256([slot, number])
         receipt = journal.receipt("judge", attempt)
         if receipt is None:
             if (journal.directory / f"judge-{attempt}-start.json").is_file():
@@ -139,7 +147,7 @@ def judge_attempt(journal, slot, input_hash, retry_limit, retry_rejected, *, iso
 def scheduled_judge(journal, model, run_id, instructions, data, *,
                     retry_limit=1, retry_rejected=False, isolate_requests=False):
     input_hash = json_sha256([model, instructions, data])
-    if type(retry_limit) is not int or not 1 <= retry_limit <= 10:
+    if type(retry_limit) is not int or not 1 <= retry_limit <= MAX_JUDGE_ATTEMPTS:
         raise ValueError("Invalid approved Judge attempt limit")
     attempt_id, receipt = judge_attempt(journal, run_id, input_hash, retry_limit, retry_rejected,
                                         isolate_requests=isolate_requests)

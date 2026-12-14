@@ -198,20 +198,26 @@ class OrchestratorTests(unittest.TestCase):
             self.assertEqual(self.invoke(*resume, "priority")[1], 1)
             self.assertEqual((preflight_calls.call_count, self.model.call_count), (1, 1))
 
+            self.assertEqual(self.invoke(*resume, "priority", "--retry-rejected-judge")[1], 1)
+            receipts = {path: path.read_bytes() for path in (pipeline / "round-1-candidate").glob("judge-*-receipt.json")}
+            self.assertEqual((len(receipts), self.model.call_count), (2, 2))
             self.model.side_effect = self.judge
             self.assertEqual(self.invoke(*resume, "priority", "--retry-rejected-judge")[1], 1)
+            self.assertEqual(self.model.call_count, 2)
+            self.assertEqual(self.invoke(*resume, "priority", "--retry-rejected-judge=3")[1], 1)
             self.assertTrue((pipeline / "priority-done.json").is_file())
             self.assertEqual(rejected.read_bytes(), original_receipt)
-            self.assertEqual(len(list((pipeline / "round-1-candidate").glob("judge-*-receipt.json"))), 3)
+            self.assertEqual({path: path.read_bytes() for path in receipts}, receipts)
+            self.assertEqual(len(list((pipeline / "round-1-candidate").glob("judge-*-receipt.json"))), 4)
             complete, code = self.invoke(*resume, "full")
             self.assertEqual((complete["status"], code, preflight_calls.call_count, self.model.call_count),
-                             ("PENDING_APPROVAL", 0, 4, 9), complete)
+                             ("PENDING_APPROVAL", 0, 4, 10), complete)
             self.assertEqual(read(saved)["attempts"][-1]["run_id"], run_id)
 
             skill.write_bytes(skill.read_bytes() + b"\n")
             changed, code = self.invoke(*resume, "full")
             self.assertEqual((changed["reason"], code, self.model.call_count),
-                             ("CANDIDATE_MANIFEST_MISMATCH", 2, 9))
+                             ("CANDIDATE_MANIFEST_MISMATCH", 2, 10))
 
     @unittest.skipUnless(cat_executable(), "requires cat for the local reference fixture")
     def test_full_candidate_and_interrupted_regression_reuse_receipts(self):

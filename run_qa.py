@@ -422,7 +422,7 @@ def pipeline_command(args, root=ROOT):
                                                  if args.regression_dataset else None)
             schedule.write(definition, options)
         pipeline = orchestrator.Pipeline(root, directory, options, regression_stage=args.regression_stage,
-                                         retry_rejected_judge=args.retry_rejected_judge)
+                                         judge_attempt_limit=args.retry_rejected_judge or 1)
         try:
             contract_path = directory / "regression-contract.json"
             if args.execution_contract:
@@ -562,6 +562,24 @@ def pipeline_command(args, root=ROOT):
                     pipeline.execution_contract.bind_judge_recovery(read_regular(recovery_path), reference, options)
                 if not contract_path.exists():
                     schedule.write(contract_path, bound)
+            archive_path = directory / "baseline-judge-archive.json"
+            saved_archive = schedule.read(archive_path) if archive_path.is_file() else None
+            if args.reuse_baseline_judges_from or saved_archive:
+                source_id = artifact_id(args.reuse_baseline_judges_from or saved_archive["pipeline_id"], "pipeline-")
+                source = checked_path(artifacts, f"metadata/{source_id}", stat.S_ISDIR)
+                archived = schedule.read(source / "pipeline-start.json")
+                archived_contract = schedule.read(source / "regression-contract.json")
+                archived_contract_body = schedule.read(orchestrator.bound_file(archived_contract))
+                if (source == directory or options["mode"] != "regression" or not pipeline.execution_contract
+                        or pipeline.execution_contract.version != 3 or archived_contract_body["version"] != 3
+                        or any(options[field] != archived[field] for field in ("target", "judge_model", "policy"))):
+                    raise ContractError("INCOMPATIBLE_BASELINE_JUDGE_ARCHIVE", "Baseline archive requirements differ")
+                archive = {"pipeline_id": source_id, "contract_sha256": archived_contract["sha256"]}
+                if saved_archive and archive != saved_archive:
+                    raise ContractError("BASELINE_JUDGE_ARCHIVE_CHANGED", "Resume with the saved baseline archive")
+                if not saved_archive:
+                    schedule.write(archive_path, archive)
+                pipeline.baseline_judge_archive = (source, archived_contract["sha256"])
             status, reason, code = orchestrator.run(pipeline, package, requests, config["workspace_root"],
                                                     batch_id=options["batch_id"], repair_id=options["repair_id"])
             for request in requests:
@@ -590,6 +608,8 @@ def validate_pipeline_options(parser, args):
                  args.max_seconds)
     if any(value is not None for value in forbidden):
         parser.error("Invalid option for --mode pipeline")
+    if args.reuse_baseline_judges_from and not args.resume_pipeline:
+        parser.error("--reuse-baseline-judges-from requires --resume-pipeline")
     if bool(args.plan) != bool(args.plan_id) or (args.plan and args.plan_spec) or (args.dataset and not args.plan_spec):
         parser.error("Use --plan with --plan-id, or use --plan-spec with an optional --dataset")
     if args.resume_pipeline:
@@ -678,8 +698,11 @@ def main() -> int:
     parser.add_argument("--regression-stage", choices=("plan", "runtime-probe", "priority", "full"),
                         help="Local-candidate execution stage (default: plan)")
     parser.add_argument("--execution-contract", type=Path, help="Bind a versioned regression evidence contract")
-    parser.add_argument("--retry-rejected-judge", action="store_true",
-                        help="After recovery, allow one additional attempt for a confirmed Judge 429")
+    parser.add_argument("--retry-rejected-judge", nargs="?", const=2, type=int,
+                        choices=range(2, schedule.MAX_JUDGE_ATTEMPTS + 1), metavar="TOTAL_ATTEMPTS",
+                        help="After recovery, set the total attempt limit for confirmed Judge 429s (default: 2)")
+    parser.add_argument("--reuse-baseline-judges-from", metavar="PIPELINE_ID",
+                        help="Reuse matching baseline Judge receipts from a saved v3 regression")
     args = parser.parse_args()
     if args.mode == "pipeline":
         validate_pipeline_options(parser, args)
@@ -692,7 +715,7 @@ def main() -> int:
             parser.exit(2, f"qa error: {message}\n")
     if any((args.evaluate_only, args.regression_only, args.resume_pipeline, args.no_repair, args.preserved_regression,
             args.windows_profile, args.approved_cli_version, args.candidate_path, args.candidate_sha256,
-            args.priority_case, args.regression_stage, args.retry_rejected_judge)):
+            args.priority_case, args.regression_stage, args.retry_rejected_judge, args.reuse_baseline_judges_from)):
         parser.error("Pipeline options require --mode pipeline")
     schedule_options = (args.schedule, args.starts_at, args.every_seconds, args.slot, args.spending_mode,
                         args.max_tokens, args.max_cost_microusd)

@@ -496,7 +496,7 @@ def markdown_report(session):
 def run_evaluation(root: Path, directory: Path, target, path, approved_id, batch_id, model, adapter_name,
                    adapter, previous_id=None, *, combine=False, journal=None, imports=None, vote=None,
                    stop_on_service_limit=False, partial_batch=None, isolate_requests=False,
-                   execution_contract=None, side=None, selected_cases=None, polarity_cases=()):
+                   execution_contract=None, side=None, selected_cases=None, polarity_cases=(), baseline_judge=None):
     artifact_id(batch_id, "batch-")
     identifier(target)
     if not re.fullmatch(r"plan-[a-f0-9]{64}", approved_id):
@@ -591,6 +591,11 @@ def run_evaluation(root: Path, directory: Path, target, path, approved_id, batch
                             if execution_contract:
                                 reusable = execution_contract.vote(side, frozen_case, run_id, vote, model,
                                                                    instructions, payload)
+                                if reusable:
+                                    output, provenance["judge_import"] = reusable
+                                    return output
+                            if preserved and baseline_judge:
+                                reusable = baseline_judge(run_id, instructions, payload)
                                 if reusable:
                                     output, provenance["judge_import"] = reusable
                                     return output

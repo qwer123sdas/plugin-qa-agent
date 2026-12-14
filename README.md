@@ -320,7 +320,11 @@ Full QA uses the existing dedicated Runtime configuration and `CODEX_API_KEY` fo
 
 For a local candidate, supply `--candidate-path` under the configured `workspace_root/candidates`, its file manifest SHA-256 with `--candidate-sha256`, and one or more frozen IDs with `--priority-case`. The pipeline binds the candidate and builds a separate execution plan using the approved cases and expectations. When the approved plan uses a different CLI version from the project default, set `--approved-cli-version` to the approved value. Use `--windows-profile mxc` to bind read-only MXC execution plans and require matching preflight evidence.
 
-Resume the same pipeline with `--regression-stage plan` for a call-free slot inventory or `--regression-stage runtime-probe` for one Runtime attempt on the first priority case. After the Runtime probe completes and Judge service is available, use `--regression-stage priority` to evaluate the priority cases. After those cases pass both judgments, `--regression-stage full` continues the paired rounds. `--preserved-regression` imports compatible evidence. A confirmed Judge 429 keeps its receipt and accepts one additional attempt for that slot only when `--retry-rejected-judge` is supplied after service recovery.
+Resume the same pipeline with `--regression-stage plan` for a call-free slot inventory or `--regression-stage runtime-probe` for one Runtime attempt on the first priority case. After the Runtime probe completes and Judge service is available, use `--regression-stage priority` to evaluate the priority cases. After those cases pass both judgments, `--regression-stage full` continues the paired rounds. `--preserved-regression` imports compatible evidence.
+
+After Judge service recovers, `--retry-rejected-judge` allows a second attempt for a slot with a confirmed HTTP 429. If that attempt also received a confirmed 429, use `--retry-rejected-judge=3` to allow a third attempt. The argument is a total per-slot limit from 2 to 10. Previous receipts are retained, completed slots are reused, and requests with unconfirmed outcomes remain subject to the existing recovery checks.
+
+When resuming a v3 regression with preserved baseline Runtime evidence, supply `--reuse-baseline-judges-from <pipeline-id>` to reuse matching Judge receipts from another v3 regression. The source is saved with the new pipeline. Each reused vote must match the round, Runtime ID, vote number, model, instructions, and input, and must have a completed receipt.
 
 | Stage | Handoff and failure behavior |
 | --- | --- |

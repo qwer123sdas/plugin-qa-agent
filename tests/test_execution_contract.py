@@ -9,12 +9,34 @@ from runners.budget import Exhausted
 from runners.contracts import ContractError
 from runners.execution_contract import ExecutionContract
 from runners.integrity import json_sha256, sha256
+from runners.journal import write
 from runners.orchestrator import priority_outcome
 from runners.schedule import scheduled_judge
+from runners.slot_import import judge_receipt
 from runners.windows_case import verify_powershell_read
 
 
 class ExecutionContractTests(unittest.TestCase):
+    def test_baseline_judge_reuse_requires_matching_request_and_terminal_receipt(self):
+        slot = "a" * 64
+        request_hash = json_sha256(["model", "instructions", {"input": "same"}])
+        usage = {"total_tokens": 1}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            start = root / f"judge-{slot}-start.json"
+            receipt = root / f"judge-{slot}-receipt.json"
+            args = (root, root, slot, [slot], "model")
+            write(start, {"kind": "judge", "run_id": slot, "slot_id": slot, "input_sha256": request_hash})
+            with self.assertRaisesRegex(ValueError, "ARCHIVED_JUDGE_OUTCOME_UNCONFIRMED"):
+                judge_receipt(*args, request_hash)
+            write(receipt, {"slot_id": slot, "input_sha256": request_hash, "worker_terminated": True,
+                            "request_state": "processed", "usage": usage,
+                            "value": {"output": {"model": "model", "payload": {}, "usage": usage}}})
+            self.assertIsNone(judge_receipt(*args, json_sha256(["different"])))
+            output, ref = judge_receipt(*args, request_hash)
+            self.assertEqual(output.usage, usage)
+            self.assertEqual(ref["sha256"], sha256(receipt.read_bytes()))
+
     def test_priority_holds_on_a_disagreement_even_when_both_aggregate_votes_pass(self):
         sessions = [{"cases": [{"test_id": "example", "attempts": [
             {"verdict": "PASS", "semantic": {"judge_status": "COMPLETED"},

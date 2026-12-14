@@ -18,7 +18,7 @@ from .integrity import checked_path, file_manifest, json_sha256, read_regular, r
 from .judge_adapter import JudgeError
 from .journal import Journal, binding, read, write
 from .recovery import LaunchBlocked
-from .schedule import judge_attempt, judge_binding, scheduled_judge
+from .schedule import judge_attempt, judge_attempt_ids, judge_binding, scheduled_judge
 
 
 def identity(prefix):
@@ -52,7 +52,7 @@ def priority_outcome(sessions, priority):
 
 
 class Pipeline:
-    def __init__(self, root, directory, options, *, regression_stage=None, retry_rejected_judge=False):
+    def __init__(self, root, directory, options, *, regression_stage=None, judge_attempt_limit=1):
         self.root = root
         self.directory = directory
         self.artifacts = directory.parent.parent
@@ -61,8 +61,9 @@ class Pipeline:
         self.stages = {}
         self.journals = {}
         self.regression_stage = regression_stage or ("plan" if "local_candidate" in options else "full")
-        self.retry_rejected_judge = retry_rejected_judge
+        self.judge_attempt_limit = judge_attempt_limit
         self.execution_contract = None
+        self.baseline_judge_archive = None
 
     def reserve(self, stage, prefix, *, fresh=False):
         marker = self.directory / f"{stage}-id.json"
@@ -197,7 +198,7 @@ class Pipeline:
                     revised = self.execution_contract.logical_vote(logical, test_id)
                     if revised != logical:
                         legacy = json_sha256([logical, run_id])
-                        for old_id in (legacy, json_sha256([legacy, 2])):
+                        for old_id in judge_attempt_ids(legacy):
                             if (journal.directory / f"judge-{old_id}-start.json").is_file():
                                 old = journal.receipt("judge", old_id)
                                 if old is None or old["request_state"] == "unknown":
@@ -210,8 +211,19 @@ class Pipeline:
                         raise JudgeError("JUDGE_PLAN_NO_CALL")
                 return scheduled_judge(journal, model, receipt_id, instructions, data,
                                        isolate_requests=isolate,
-                                       retry_limit=2 if self.retry_rejected_judge and not offline else 1,
-                                       retry_rejected=self.retry_rejected_judge and not offline)
+                                       retry_limit=self.judge_attempt_limit if not offline else 1,
+                                       retry_rejected=self.judge_attempt_limit > 1 and not offline)
+
+            baseline_judge = None
+            if self.baseline_judge_archive and side in ("round-1-baseline", "round-2-baseline"):
+                source, contract_sha256 = self.baseline_judge_archive
+
+                def baseline_judge(run_id, instructions, data):
+                    slot = json_sha256([f"{logical_name}-{contract_sha256}", run_id])
+                    return slot_import.judge_receipt(
+                        self.artifacts, source / side, slot, judge_attempt_ids(slot), model,
+                        json_sha256([model, instructions, data]),
+                    )
 
             _, code = semantic.run_evaluation(
                 self.root, directory, self.target, first.plan_ref.path, first.plan_ref.plan_id, batch_id,
@@ -219,6 +231,7 @@ class Pipeline:
                 stop_on_service_limit=True,
                 partial_batch=partial_batch, isolate_requests=isolate, execution_contract=self.execution_contract,
                 side=side, selected_cases=selected_cases,
+                baseline_judge=baseline_judge,
                 polarity_cases=self.execution_contract.polarity_cases if self.execution_contract else (),
             )
             self.stages[name]["partial_report"] = (directory / "evaluation.json").relative_to(self.artifacts).as_posix()
@@ -282,7 +295,7 @@ class Pipeline:
                             elif legacy_receipt:
                                 detail.update(reason="EVALUATION_CONDITIONS_CHANGED", legacy_receipt=legacy_id)
                                 state = "REEVALUATE"
-                        for attempt_id in (slot_id, json_sha256([slot_id, 2])):
+                        for attempt_id in judge_attempt_ids(slot_id):
                             receipt = journal.receipt("judge", attempt_id)
                             if receipt:
                                 state = receipt["request_state"].upper()

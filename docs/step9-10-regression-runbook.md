@@ -34,3 +34,15 @@ python -B run_qa.py --target prompt-coach --mode pipeline --resume-pipeline $qaP
 ```
 
 서비스 접근이 차단되거나 요청 처리 결과가 미확정이면 Pipeline의 차단 사유와 최신 체크포인트를 보존한다. 미확정 요청은 기존 복구 절차를 적용한다. 기존 STEP 9.9의 공식 `HELD`는 별도 기록으로 남는다. 게시와 ChatGPT Host QA는 이 회귀 범위 밖이다.
+
+## 실행 잠금과 Judge 요청 복구
+
+같은 증거 루트를 사용하는 실실행 Pipeline은 순차로 재개한다. `launch.lock` 경합이 발생하면 선행 Pipeline 종료와 최신 체크포인트 기록을 확인하고, 대기 중인 Pipeline을 같은 ID로 재개한다.
+
+확정 HTTP 429가 기록되면 요청·거절 영수증과 체크포인트를 보존한다. 서비스 복구 후 `--retry-rejected-judge`로 두 번째 시도를 허용한다. 두 번째 시도까지 확정 429였으면 `--retry-rejected-judge=3`으로 세 번째 시도를 허용할 수 있다. 완료 영수증은 재사용한다. 시작 기록만 있거나 제공자 처리 여부가 미확정이면 기존 복구 절차에서 요청의 상태를 확인한다.
+
+## 보존 응답의 의도·완성도 재판정
+
+`PC92-EXCEPTION`의 원본·후보 비교에서 평가 기준의 적용 범위를 확인할 때 [의도·입력 완성도 검토 지침 v1](step9-10-judge-intent-review-v1.md)을 사용한다. 기존 실행 계약에서 Judge 지침 참조만 교체해 별도 해시를 부여한다. 두 라운드의 원본·후보 응답 4건마다 독립 Judge를 두 번 호출한다. 원래 Judge 입력과 해시가 일치하는지 먼저 검증하고, 기존 Runtime과 기준 기록을 보존한다.
+
+`artifacts/metadata/step9-10-intent-review/replay.py --plan`은 모델 호출 없이 네 응답의 입력을 점검한다. Python으로 같은 파일을 실행하면 새 Judge 영수증과 사례 비교를 해당 폴더에 기록한다. 기존 전체 회귀의 영수증과 공식 후보 상태는 계속 그 회귀 ID에 연결한다.
