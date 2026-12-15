@@ -1,0 +1,80 @@
+schema_version: 1
+command_revision: 1
+commands:
+  qa.target.register:
+    inputs: {target_config_ref: ref, source_ref: ref, source_metadata_ref: ref}
+    optional: {release_id: id}
+    outputs: {registration_ref: ref}
+  qa.plan.draft:
+    inputs: {registration_ref: ref, skill_id: id, excerpts: refs, regression_refs: refs}
+    optional: {proposal_ref: ref, manager_context_ref: ref}
+    outputs: {draft_ref: ref}
+    skill: qa-plan-authoring
+  qa.plan.freeze:
+    inputs: {registration_ref: ref, approved_spec_ref: ref, dataset_ref: ref, runtime_profile_ref: ref}
+    outputs: {plan_ref: ref}
+    approval: true
+  qa.runtime.run:
+    inputs: {plan_ref: ref, plan_id: id, cases: ids, runtime_profile_ref: ref}
+    optional: {candidate_ref: ref}
+    outputs: {batch_ref: ref}
+    approval: true
+    execution: runtime
+  qa.evidence.rules:
+    inputs: {test_id: id, run_id: id, evidence_index_ref: ref}
+    optional: {dataset_ref: ref, plan_ref: ref, review_ref: ref}
+    one_of: [dataset_ref, plan_ref]
+    outputs: {rules_ref: ref}
+  qa.judge.evaluate:
+    inputs: {plan_ref: ref, execution_contract_ref: ref, test_id: id, run_id: id, slot: id, response_ref: ref, judge_profile_ref: ref}
+    optional: {previous_evaluation_ref: ref, observation_refs: refs, manager_context_ref: ref}
+    outputs: {judgment_ref: ref}
+    approval: true
+    execution: judge
+    skill: qa-independent-judge
+  qa.outcome.combine:
+    inputs: {plan_ref: ref, batch_ref: ref, rule_refs: refs, judgment_refs: refs}
+    optional: {judge_unavailable_ref: ref}
+    outputs: {evaluation_ref: ref}
+  qa.failure.analyze:
+    inputs: {plan_ref: ref, evaluation_ref: ref}
+    outputs: {analysis_ref: ref}
+  qa.repair.propose:
+    inputs: {plan_ref: ref, analysis_ref: ref, parent_manifest_ref: ref, repair_scope_ref: ref, proposal_profile_ref: ref}
+    optional: {manager_context_ref: ref}
+    outputs: {proposal_ref: ref}
+    approval: true
+    execution: repair_proposal
+    skill: qa-repair-proposal
+  qa.repair.apply:
+    inputs: {proposal_ref: ref, analysis_ref: ref, plan_ref: ref, parent_manifest_ref: ref, repair_scope_ref: ref}
+    outputs: {candidate_ref: ref}
+    approval: true
+  qa.evidence.import:
+    inputs: {kind: [runtime, judge], archive_ref: ref, plan_ref: ref, execution_contract_ref: ref, slot: id, expected_identity_ref: ref}
+    outputs: {import_ref: ref}
+  qa.regression.verify:
+    inputs: {phase: [plan, runtime-probe, priority, full], plan_ref: ref, execution_contract_ref: ref, baseline_ref: ref, candidate_ref: ref}
+    optional: {priority_cases: ids, archive_ref: ref, priority_gate_ref: ref}
+    outputs: {regression_ref: ref}
+    approval: true
+  qa.workflow.run:
+    inputs: {mode: [full, evaluate_only, auto_repair]}
+    optional: {plan_ref: ref, batch_ref: ref, draft_ref: ref, approved_spec_ref: ref}
+    variants:
+      field: mode
+      require: {full: [], evaluate_only: [plan_ref, batch_ref], auto_repair: [plan_ref]}
+    outputs: {workflow_ref: ref}
+  qa.workflow.resume:
+    inputs: {workflow_id: id, checkpoint_ref: ref}
+    outputs: {checkpoint_ref: ref}
+    approval: true
+  qa.schedule.manage:
+    inputs: {action: [register, start, stop, run], schedule_id: id}
+    optional: {plan_ref: ref, starts_at: timestamp, every_seconds: positive, slot: nonnegative}
+    variants:
+      field: action
+      require: {register: [plan_ref, starts_at, every_seconds], start: [], stop: [], run: [slot]}
+      exclusive: true
+    outputs: {schedule_ref: ref}
+    approval: true

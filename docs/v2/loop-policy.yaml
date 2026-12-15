@@ -1,0 +1,81 @@
+schema_version: 1
+policy_id: plugin-qa-v2-default
+status: proposed
+inheritance: min_of_approved_limits
+accounting_scope: campaign_id
+max_in_flight_starts: 1
+budget:
+  max_elapsed_seconds: 7200
+  cleanup_reserve_seconds: 30
+  max_cases_per_plan: 20
+  max_tasks: 2000
+  max_runtime_launches: 160
+  max_judge_attempts: 320
+  max_repair_proposal_attempts: 6
+  max_tokens: 300000
+  max_cost_microusd: null
+  spending_mode: observed
+  max_resume_attempts: 6
+  # Counter names here match workflow.yaml edge charges.
+  max_execution_retries: 20
+  max_judge_resolutions: 10
+  max_repair_cycles: 3
+  max_regression_cycles: 4
+
+stop_reasons:
+  integrity_violation: STOPPED
+  cancellation: STOPPED
+  budget_exhausted: STOPPED
+  same_failure_repeated: STOPPED
+  no_verified_improvement: STOPPED
+  new_regression_or_newly_blocked: STOPPED
+  duplicate_candidate: STOPPED
+  environment_blocked: BLOCKED
+  outcome_unconfirmed: BLOCKED
+
+loops:
+  execution_retry:
+    counter: execution_retries
+    max_additional_attempts_per_slot: 2
+    total_attempts_per_slot: 3
+    additional_attempts_without_approval: 0
+    eligible_states: [CONFIRMED_NOT_STARTED, CONFIRMED_REJECTED_TRANSIENT, APPROVED_RETRYABLE_TERMINAL_RUNTIME]
+    deny_states: [UNKNOWN, VALID_JUDGMENT, VERIFIED_PLUGIN_FAILURE, INTEGRITY_ERROR, ENVIRONMENT_BLOCKED]
+    termination_confirmation: required_if_child_started
+    approval_for_confirmed_429: required
+    delays_seconds: [5, 15]
+    retry_after: honor_if_within_remaining_work_time
+    success: [VALID_RESULT, REUSABLE_RECEIPT_FOUND]
+    stop: [SLOT_LIMIT, CAMPAIGN_LIMIT, REPEATED_FAILURE, BUDGET_EXHAUSTED, NO_SAFE_RETRY, ENVIRONMENT_BLOCKED, INTEGRITY_VIOLATION]
+  judge_resolution:
+    counter: judge_resolutions
+    initial_independent_votes_per_regression_response: 2
+    max_reviews_per_response_criterion: 1
+    max_new_model_attempts_per_review: 0
+    eligible_states: [VALID_DISAGREEMENT]
+    allow: [CHECK_BOUND_EVIDENCE, VERIFY_RULE_APPLICABILITY, RECORD_UNRESOLVED]
+    preserve_all_valid_votes: true
+    success: [APPROVED_DETERMINISTIC_RESOLUTION]
+    stop: [UNRESOLVED_DISAGREEMENT, REVIEW_LIMIT, CAMPAIGN_LIMIT, BUDGET_EXHAUSTED, INTEGRITY_VIOLATION]
+  repair:
+    counter: repair_cycles
+    max_proposals_per_cycle: 1
+    max_candidate_applies_per_cycle: 1
+    eligible_states: [CONFIRMED_PLUGIN_FAILURE_AND_APPROVED_RANGE]
+    continuation: [STABLE_COMPARISON, STRICTLY_REDUCED_REQUIRED_FAILURE_SET, NO_NEW_REQUIRED_FAILURE, NO_NEW_BLOCKER, UNSEEN_FAILURE_SIGNATURE]
+    success: [ALL_REQUIRED_CHECKS_PASS_AND_REGRESSION_VERIFIED]
+    stop: [NO_ELIGIBLE_REPAIR, REPEATED_FAILURE, NO_VERIFIED_IMPROVEMENT, NEW_REGRESSION, UNRESOLVED_COMPARISON, CYCLE_LIMIT, BUDGET_EXHAUSTED, INTEGRITY_VIOLATION, ENVIRONMENT_BLOCKED]
+  regression:
+    counter: regression_cycles
+    max_cycles_per_candidate_comparison_identity: 1
+    max_runtime_probes_per_cycle: 1
+    max_priority_validations_per_cycle: 1
+    max_full_comparisons_per_cycle: 1
+    rounds: 2
+    sides: [baseline, candidate]
+    votes_per_response: 2
+    plan_stage_new_starts: 0
+    priority_gate: required_when_bound_by_execution_contract
+    eligible_states: [VERIFIED_CANDIDATE_AND_FROZEN_COMPARISON]
+    success: [ALL_REQUIRED_CASES_VERIFIED]
+    stop: [PRIORITY_GATE_HELD, UNRESOLVED_COMPARISON, NEW_REGRESSION, DUPLICATE_CANDIDATE, CYCLE_LIMIT, BUDGET_EXHAUSTED, INTEGRITY_VIOLATION, ENVIRONMENT_BLOCKED]

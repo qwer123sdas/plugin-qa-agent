@@ -1,0 +1,269 @@
+schema_version: 1
+workflow_id: plugin-qa-v2
+command_revision: 1
+command_registry: skill-command-catalog.md#command-registry
+loop_policy: loop-policy.yaml
+initial: init
+terminal: [completed, failed, stopped]
+suspended: [waiting, blocked, interrupted]
+entry_commands:
+  qa.workflow.run: [full, evaluate_only, auto_repair]
+  qa.regression.verify: [regression_only]
+  qa.schedule.manage: [registered_occurrence]
+resume_command: qa.workflow.resume
+task_statuses: [READY, RUNNING, WAITING, BLOCKED, INTERRUPTED, FAILED, COMPLETED]
+qa_verdicts: [PASS, FAIL, BLOCKED, INCONCLUSIVE, ERROR, SKIPPED]
+candidate_statuses: [ABSENT, STAGED, HELD, VERIFIED, PENDING_APPROVAL]
+workflow_statuses: [RUNNING, WAITING, BLOCKED, INTERRUPTED, COMPLETED, FAILED, STOPPED]
+
+task_status_routes:
+  READY: no_outcome_transition
+  RUNNING: no_outcome_transition
+  WAITING: [APPROVAL_REQUIRED, DEPENDENCY_BLOCKED]
+  BLOCKED: [ENVIRONMENT_BLOCKED, DEPENDENCY_BLOCKED, OUTCOME_UNKNOWN, SLOTS_PENDING, RETRY_CANDIDATE, EVIDENCE_UNRESOLVED, RESUME_REFUSED, BUDGET_EXHAUSTED, INTEGRITY_VIOLATION]
+  INTERRUPTED: [INTERRUPTED]
+  FAILED: [FATAL_FAILURE, INTEGRITY_VIOLATION, RETRY_CANDIDATE, OUTCOME_UNKNOWN, EVIDENCE_INCOMPATIBLE]
+  COMPLETED: use_node_decision_event
+
+# Rows are evaluated in order before a phase transition. Scope excludes report,
+# suspended nodes and terminal nodes. A report path never dispatches model work.
+global_precedence:
+  - [INTEGRITY_VIOLATION, report, STOPPED]
+  - [CANCEL_REQUESTED, report, STOPPED]
+  - [BUDGET_EXHAUSTED, report, STOPPED]
+  - [REPEATED_TRANSPORT_ERROR, report, STOPPED]
+  - [REQUEST_OUTCOME_UNCONFIRMED, report, BLOCKED]
+  - [ENVIRONMENT_BLOCKED, report, BLOCKED]
+  - [INTERRUPTED, report, INTERRUPTED]
+  - [APPROVAL_REQUIRED, report, WAITING]
+  - [DEPENDENCY_BLOCKED, report, BLOCKED]
+  - [FATAL_FAILURE, report, FAILED]
+
+# A transition is [event, next_node, report_disposition?]. A disposition is
+# required for a transition to report, except for report's own direct fallback.
+nodes:
+  init:
+    operation: initialize_workflow
+    transitions:
+      - [ADMITTED, inspect]
+  inspect:
+    command: qa.target.register
+    transitions:
+      - [REGISTERED, plan]
+  plan:
+    command: qa.plan.freeze
+    transitions:
+      - [DRAFT_NEEDED, plan_draft]
+      - [PLAN_READY_RUN, run]
+      - [PLAN_READY_EVIDENCE, evidence_import]
+      - [PLAN_READY_REGRESSION, regression_admit]
+  plan_draft:
+    command: qa.plan.draft
+    transitions:
+      - [DRAFT_RECORDED, report, WAITING]
+  evidence_import:
+    command: qa.evidence.import
+    transitions:
+      - [RUNTIME_COMPATIBLE, evaluate_rules]
+      - [EVIDENCE_UNRESOLVED, report, BLOCKED]
+      - [EVIDENCE_INCOMPATIBLE, report, FAILED]
+  run:
+    command: qa.runtime.run
+    transitions:
+      - [BATCH_RECORDED, evaluate_rules]
+      - [RETRY_CANDIDATE, recover]
+      - [OUTCOME_UNKNOWN, report, BLOCKED]
+  evaluate_rules:
+    command: qa.evidence.rules
+    transitions:
+      - [RULES_NEED_JUDGE, evaluate_judge]
+      - [RULES_READY_COMBINE, evaluate_combine]
+  evaluate_judge:
+    command: qa.judge.evaluate
+    transitions:
+      - [JUDGE_RECORDED, evaluate_combine]
+      - [JUDGE_UNAVAILABLE_RECORDED, evaluate_combine]
+      - [RETRY_CANDIDATE, recover]
+      - [OUTCOME_UNKNOWN, report, BLOCKED]
+  evaluate_combine:
+    command: qa.outcome.combine
+    transitions:
+      - [QA_PASS_HAS_CANDIDATE, regression_admit]
+      - [QA_PASS_NO_CANDIDATE, report, COMPLETED]
+      - [QA_CONFIRMED_FAIL, diagnose]
+      - [VALID_DISAGREEMENT, judge_resolution]
+      - [QA_OTHER_RECORDED, report, COMPLETED]
+  judge_resolution:
+    command: qa.evidence.rules
+    operation: deterministic_disagreement_review
+    transitions:
+      - [REVIEWED_COMBINE, evaluate_combine]
+      - [REVIEWED_PRIORITY, regression_priority]
+      - [REVIEWED_FULL, regression_full]
+      - [RESOLUTION_EXHAUSTED, report, COMPLETED]
+  diagnose:
+    command: qa.failure.analyze
+    transitions:
+      - [REPAIR_ELIGIBLE, repair_propose]
+      - [NO_ELIGIBLE_REPAIR, report, COMPLETED]
+      - [REPAIR_STOP, report, STOPPED]
+  repair_propose:
+    command: qa.repair.propose
+    transitions:
+      - [PROPOSAL_READY, repair_apply]
+      - [NO_ELIGIBLE_REPAIR, report, COMPLETED]
+      - [RETRY_CANDIDATE, recover]
+      - [OUTCOME_UNKNOWN, report, BLOCKED]
+  repair_apply:
+    command: qa.repair.apply
+    transitions:
+      - [NEW_CANDIDATE, regression_admit]
+      - [DUPLICATE_CANDIDATE, report, STOPPED]
+  regression_admit:
+    operation: admit_candidate_and_charge_cycle
+    transitions:
+      - [NEW_REGRESSION_CYCLE, regression_plan]
+      - [RESERVED_PROBE_ALLOWED, regression_probe]
+      - [RESERVED_PRIORITY_ALLOWED, regression_priority]
+      - [RESERVED_FULL_ALLOWED, regression_full]
+      - [REGRESSION_ALREADY_RECORDED, report, COMPLETED]
+      - [REGRESSION_LIMIT, report, STOPPED]
+  regression_plan:
+    command: qa.regression.verify
+    phase: plan
+    transitions:
+      - [PLAN_ONLY_DONE, report, COMPLETED]
+      - [PROBE_REQUIRED, regression_probe]
+      - [PRIORITY_REQUIRED, regression_priority]
+      - [FULL_ALLOWED, regression_full]
+  regression_probe:
+    command: qa.regression.verify
+    phase: runtime-probe
+    transitions:
+      - [PROBE_ONLY_DONE, report, COMPLETED]
+      - [PROBE_READY, regression_priority]
+      - [PROBE_GATE_HELD, report, COMPLETED]
+  regression_priority:
+    command: qa.regression.verify
+    phase: priority
+    transitions:
+      - [PRIORITY_ONLY_DONE, report, COMPLETED]
+      - [PRIORITY_VERIFIED, regression_full]
+      - [PRIORITY_GATE_HELD, report, COMPLETED]
+      - [VALID_DISAGREEMENT, judge_resolution]
+      - [SLOTS_PENDING, report, BLOCKED]
+  regression_full:
+    command: qa.regression.verify
+    phase: full
+    transitions:
+      - [REGRESSION_VERIFIED, report, COMPLETED]
+      - [CONFIRMED_IMPROVEMENT_WITH_REMAINING_FAILURE, diagnose]
+      - [NEW_REGRESSION_OR_NO_PROGRESS, report, STOPPED]
+      - [REGRESSION_HELD, report, COMPLETED]
+      - [VALID_DISAGREEMENT, judge_resolution]
+      - [SLOTS_PENDING, report, BLOCKED]
+  recover:
+    operation: reconcile_starts_receipts_and_process_exit
+    transitions:
+      - [RETRY_RUNTIME, run]
+      - [RETRY_JUDGE, evaluate_judge]
+      - [RETRY_PROPOSAL, repair_propose]
+      - [REUSED_RUNTIME_RESULT, evaluate_rules]
+      - [REUSED_JUDGE_RESULT, evaluate_combine]
+      - [REUSED_PROPOSAL_RESULT, repair_apply]
+      - [RESTORED, $cursor]
+      - [RECOVERY_UNRESOLVED, report, BLOCKED]
+      - [RETRY_STOP, report, STOPPED]
+  resume:
+    command: qa.workflow.resume
+    operation: validate_admission_only
+    transitions:
+      - [RESUME_VALIDATED, recover]
+      - [RESUME_REFUSED, report, BLOCKED]
+  report:
+    operation: publish_result_projection
+    transitions:
+      - [REPORT_PUBLISHED, $disposition]
+      - [REPORT_PUBLICATION_FAILED, failed]
+  waiting:
+    transitions:
+      - [RESUME_ADMITTED, resume]
+      - [STOP_REQUESTED_OR_EXPIRED, report, STOPPED]
+  blocked:
+    transitions:
+      - [RESUME_ADMITTED, resume]
+      - [STOP_REQUESTED_OR_EXPIRED, report, STOPPED]
+  interrupted:
+    transitions:
+      - [RESUME_ADMITTED, resume]
+      - [STOP_REQUESTED_OR_EXPIRED, report, STOPPED]
+  completed: {transitions: []}
+  failed: {transitions: []}
+  stopped: {transitions: []}
+
+dynamic_targets:
+  $cursor: [init, inspect, plan, plan_draft, evidence_import, run, evaluate_rules, evaluate_judge, evaluate_combine, judge_resolution, diagnose, repair_propose, repair_apply, regression_admit, regression_plan, regression_probe, regression_priority, regression_full]
+  $disposition:
+    WAITING: waiting
+    BLOCKED: blocked
+    INTERRUPTED: interrupted
+    COMPLETED: completed
+    FAILED: failed
+    STOPPED: stopped
+
+event_constraints:
+  DRAFT_NEEDED: {required_fact: draft_not_already_reserved_for_binding}
+  PLAN_READY_RUN: {entry_modes: [full, auto_repair, registered_occurrence]}
+  PLAN_READY_EVIDENCE: {entry_modes: [evaluate_only]}
+  PLAN_READY_REGRESSION: {entry_modes: [regression_only]}
+  VALID_DISAGREEMENT: {required_fact: eligible_unreviewed_valid_disagreement}
+  REVIEWED_COMBINE: {review_return: evaluate_combine}
+  REVIEWED_PRIORITY: {review_return: regression_priority}
+  REVIEWED_FULL: {review_return: regression_full}
+  FULL_ALLOWED: {required_fact: full_requested_and_gate_satisfied_or_not_required}
+  RESERVED_FULL_ALLOWED: {required_fact: full_requested_and_gate_satisfied_or_not_required}
+  PRIORITY_VERIFIED: {required_fact: full_requested_and_priority_verified}
+  REPAIR_ELIGIBLE: {required_fact: confirmed_repairable_failure_and_admitted_budget}
+  CONFIRMED_IMPROVEMENT_WITH_REMAINING_FAILURE: {required_fact: stable_improvement_and_unseen_reduced_failure_set}
+  NEW_REGRESSION_CYCLE: {required_fact: unseen_comparison_identity_and_admitted_budget}
+  RETRY_RUNTIME: {recovery_origin: run, required_fact: safe_retry_admitted}
+  RETRY_JUDGE: {recovery_origin: evaluate_judge, required_fact: safe_retry_admitted}
+  RETRY_PROPOSAL: {recovery_origin: repair_propose, required_fact: safe_retry_admitted}
+  REUSED_RUNTIME_RESULT: {recovery_origin: run, required_fact: matching_completed_batch}
+  REUSED_JUDGE_RESULT: {recovery_origin: evaluate_judge, required_fact: matching_completed_judgment}
+  REUSED_PROPOSAL_RESULT: {recovery_origin: repair_propose, required_fact: matching_completed_proposal}
+  RESTORED: {recovery_origin: resume, required_fact: validated_cursor_and_child_termination}
+  RESUME_ADMITTED: {required_fact: explicit_resume_with_checked_cap_and_blocker_change}
+  REPORT_PUBLISHED: {required_fact: durable_result_projection}
+
+bindings_on_edges:
+  RETRY_CANDIDATE: {set_recovery_origin: source_node}
+  VALID_DISAGREEMENT: {set_review_return: source_node}
+  RESUME_VALIDATED: {set_recovery_origin: resume}
+
+fallback:
+  unregistered_event: FATAL_FAILURE
+  failed_edge_guard: FATAL_FAILURE
+  denied_resume: stay_suspended_without_dispatch
+  terminal_event: reject_without_dispatch
+
+child_dispatch:
+  qa.workflow.run: [qa.target.register, qa.plan.draft, qa.plan.freeze, qa.evidence.import, qa.runtime.run, qa.evidence.rules, qa.judge.evaluate, qa.outcome.combine, qa.failure.analyze, qa.repair.propose, qa.repair.apply, qa.regression.verify]
+  qa.regression.verify: [qa.evidence.import, qa.runtime.run, qa.evidence.rules, qa.judge.evaluate, qa.outcome.combine]
+  qa.schedule.manage: [qa.workflow.run]
+  qa.workflow.resume: []
+
+# Resource guards apply on the edge before dispatch. Counters are monotonically
+# consumed, including a grant whose attempt later records a safe failure.
+charge_edges:
+  recover:
+    RETRY_RUNTIME: execution_retries
+    RETRY_JUDGE: execution_retries
+    RETRY_PROPOSAL: execution_retries
+  judge_resolution_entry: judge_resolutions
+  diagnose:
+    REPAIR_ELIGIBLE: repair_cycles
+  regression_admit:
+    NEW_REGRESSION_CYCLE: regression_cycles
+  suspended:
+    RESUME_ADMITTED: resume_attempts
